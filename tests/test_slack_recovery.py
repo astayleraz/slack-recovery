@@ -725,6 +725,7 @@ console.log(JSON.stringify({
         cli.merge_state(
             archive,
             {
+                "files": {"F1": {"id": "F1"}},
                 "members": {"U1": {"id": "U1", "name": "alice2"}},
                 "messages": {
                     "C1": {
@@ -741,6 +742,8 @@ console.log(JSON.stringify({
                             "files": [{"id": "F1", "name": "notes.txt"}],
                         },
                         "1700000009.000100": {"ts": "1700000009.000100", "user": "U1", "text": "uses F2", "files": ["F2"]},
+                        "1700000010.000100": {"ts": "1700000010.000100", "user": "U1", "text": "F9 first", "files": [{"id": "F9", "name": "first-f9.txt"}]},
+                        "1700000011.000100": {"ts": "1700000011.000100", "user": "U1", "text": "F9 later msg stale", "files": [{"id": "F9", "name": "later-msg-stale.txt"}]},
                     }
                 },
             },
@@ -751,7 +754,13 @@ console.log(JSON.stringify({
             archive,
             {
                 "members": {"U1": {"id": "U1", "profile": {"fields": {}}}},
-                "messages": {"C1": {"1700000012.000100": {"ts": "1700000012.000100", "user": "U1", "text": "third F1 ref", "files": ["F1"]}}},
+                "messages": {
+                    "C1": {
+                        "1700000000.000100": {"ts": "1700000000.000100", "user": "U1", "text": "edited", "files": [{"id": "F1", "name": "renamed.txt"}]},
+                        "1700000005.000100": {"ts": "1700000005.000100", "user": "U1", "text": "second ref with stale inline copy", "files": [{"id": "F1", "name": "notes.txt"}]},
+                        "1700000012.000100": {"ts": "1700000012.000100", "user": "U1", "text": "third F1 ref", "files": ["F1"]},
+                    }
+                },
             },
             "2026-12-10-000000",
             "/snap3",
@@ -767,6 +776,8 @@ console.log(JSON.stringify({
         self.assertEqual(archive["messages"]["C1"]["1700000005.000100"]["files"][0]["name"], "renamed.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000012.000100"]["files"][0]["name"], "renamed.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000009.000100"]["files"][0]["name"], "orphan.pdf")
+        self.assertEqual(archive["messages"]["C1"]["1700000010.000100"]["files"][0]["name"], "first-f9.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000011.000100"]["files"][0]["name"], "first-f9.txt")
 
         cli.merge_state(
             archive,

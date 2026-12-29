@@ -733,47 +733,78 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
         if isinstance(c, dict) and c.get("id"):
             archive["channels"][cid] = norm_channel(c)
     files_by_id: dict[str, dict] = archive.setdefault("files", {})
-    prior_files = {fid: dict(meta) for fid, meta in files_by_id.items()}
-    top_file_ids: set[str] = set()
+    ref_seen: dict[str, object] = archive.setdefault("_file_refs", {})
+    file_fts: dict[str, int] = archive.setdefault("_file_fts", {})
+    top_supplied: set[tuple[str, str]] = set()
     for fid, raw_f in (state.get("files") or {}).items():
         if isinstance(raw_f, dict):
             key = _s(raw_f.get("id")) or _s(fid)
             if key:
-                files_by_id[key] = _merge_file_meta(files_by_id.get(key), {"id": key, **raw_f})
-                top_file_ids.add(key)
-    inline_candidates: list[tuple[int, float, str, dict]] = []
+                raw_with_id = {"id": key, **raw_f}
+                files_by_id[key] = _merge_file_meta(files_by_id.get(key), raw_with_id)
+                top_ts = (
+                    raw_f["updated"]
+                    if isinstance(raw_f.get("updated"), int) and not isinstance(raw_f.get("updated"), bool)
+                    else (
+                        raw_f["timestamp"]
+                        if isinstance(raw_f.get("timestamp"), int) and not isinstance(raw_f.get("timestamp"), bool)
+                        else 0
+                    )
+                )
+                for k in _FILE_KEYS:
+                    v = raw_with_id.get(k)
+                    valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
+                    if valid:
+                        top_supplied.add((key, k))
+                        fkey = f"{key}\t{k}"
+                        if top_ts > file_fts.get(fkey, 0):
+                            file_fts[fkey] = top_ts
+    inline_candidates: list[tuple[float, str, str, dict]] = []
     for cid, msgs in (state.get("messages") or {}).items():
         if not isinstance(msgs, dict):
             continue
         for m in msgs.values():
             if not isinstance(m, dict):
                 continue
+            mts_str = _s(m.get("ts")) or ""
             try:
-                mts = float(m.get("ts") or 0)
+                mts = float(mts_str or 0)
             except (TypeError, ValueError):
                 mts = 0.0
             for f in (m.get("files") or []):
                 if isinstance(f, dict) and _s(f.get("id")):
-                    fts = f.get("updated") if isinstance(f.get("updated"), int) else (f.get("timestamp") if isinstance(f.get("timestamp"), int) else 0)
-                    inline_candidates.append((fts, mts, cid, f))
-    changed_inline_keys: set[tuple[str, str]] = set()
-    for _fts, _mts, _cid, f in sorted(inline_candidates, key=lambda x: x[:3]):
+                    inline_candidates.append((mts, cid, mts_str, f))
+    tier2_changed: set[tuple[str, str]] = set()
+    for _mts, cid, mts_str, f in sorted(inline_candidates, key=lambda x: x[:3]):
         fid = f["id"]
+        fts = (
+            f["updated"]
+            if isinstance(f.get("updated"), int) and not isinstance(f.get("updated"), bool)
+            else (f["timestamp"] if isinstance(f.get("timestamp"), int) and not isinstance(f.get("timestamp"), bool) else 0)
+        )
         cur = dict(files_by_id.get(fid) or _merge_file_meta(None, {"id": fid}))
-        prior = prior_files.get(fid) or {}
         for k in _FILE_KEYS:
             v = f.get(k)
             valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
             if not valid:
                 continue
-            if fid in top_file_ids and cur.get(k) is not None:
+            rkey = f"{cid}\t{mts_str}\t{fid}\t{k}"
+            prev_ref = ref_seen.get(rkey)
+            ref_seen[rkey] = v
+            if (fid, k) in top_supplied:
                 continue
-            is_changed = v != prior.get(k)
-            if (fid, k) in changed_inline_keys and not is_changed:
-                continue
-            cur[k] = v
-            if is_changed:
-                changed_inline_keys.add((fid, k))
+            fkey = f"{fid}\t{k}"
+            cur_fts = file_fts.get(fkey, 0)
+            if fts > 0 and fts > cur_fts:
+                cur[k] = v
+                file_fts[fkey] = fts
+            elif prev_ref is not None and v != prev_ref and fts >= cur_fts:
+                cur[k] = v
+                tier2_changed.add((fid, k))
+            elif cur.get(k) is None and (fid, k) not in tier2_changed:
+                cur[k] = v
+                if fts > cur_fts:
+                    file_fts[fkey] = fts
         files_by_id[fid] = cur
     added = 0
     for cid, msgs in (state.get("messages") or {}).items():
@@ -783,6 +814,12 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
         for m in msgs.values():
             if isinstance(m, dict):
                 nm = norm_message(m, files_by_id)
+                for raw_mf in (m.get("files") or []):
+                    if isinstance(raw_mf, str) and raw_mf in files_by_id and nm:
+                        for k in _FILE_KEYS:
+                            fv = files_by_id[raw_mf].get(k)
+                            if fv is not None:
+                                ref_seen.setdefault(f"{cid}\t{nm['ts']}\t{raw_mf}\t{k}", fv)
                 if nm:
                     added += nm["ts"] not in bucket
                     bucket[nm["ts"]] = nm
@@ -858,6 +895,8 @@ def build_archive(roots: list[Path]) -> dict:
             print(f"+ {label}: {src}", file=sys.stderr)
             del state
 
+    archive.pop("_file_refs", None)
+    archive.pop("_file_fts", None)
     for cid in list(archive["messages"]):
         archive["messages"][cid] = sorted(archive["messages"][cid].values(), key=lambda m: float(m["ts"]))
         if not archive["messages"][cid]:
