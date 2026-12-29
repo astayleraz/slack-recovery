@@ -726,12 +726,10 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                 if prev_top is None or fts >= prev_top[0]:
                     raw_top[(key, k)] = (fts, v)
 
-    cands_by_fk: dict[tuple[str, str], list[tuple[bool, int, object, object]]] = {}
+    cands_by_fk: dict[tuple[str, str], list[tuple[bool, int, object, object, str]]] = {}
     for (fid, k), (fts, v) in raw_top.items():
         rkey = f"__top__\t\t{fid}\t{k}"
-        prev_ref = ref_seen.get(rkey)
-        ref_seen[rkey] = v
-        cands_by_fk.setdefault((fid, k), []).append((True, fts, v, prev_ref))
+        cands_by_fk.setdefault((fid, k), []).append((True, fts, v, ref_seen.get(rkey), rkey))
 
     inline_raw: list[tuple[float, str, str, dict]] = []
     for cid, msgs in (state.get("messages") or {}).items():
@@ -759,54 +757,57 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
             if not valid:
                 continue
             rkey = f"{cid}\t{mts_str}\t{fid}\t{k}"
-            prev_ref = ref_seen.get(rkey)
-            ref_seen[rkey] = v
-            cands_by_fk.setdefault((fid, k), []).append((False, fts, v, prev_ref))
+            cands_by_fk.setdefault((fid, k), []).append((False, fts, v, ref_seen.get(rkey), rkey))
 
     for (fid, k), raw_cands in cands_by_fk.items():
         fkey = f"{fid}\t{k}"
         cur_val = files_by_id[fid].get(k)
         prior_max = max_fts_map.get(fkey, 0)
         snap_max = max([prior_max, *(c[1] for c in raw_cands if c[1] > 0)])
+        for c in raw_cands:
+            if c[3] is not None or (0 < c[1] < snap_max):
+                ref_seen[c[4]] = c[2]
         cands = [c for c in raw_cands if not (0 < c[1] < snap_max)]
         if not cands:
             continue
 
         chosen: object | None = None
-        has_Chosen = False
+        has_chosen = False
+        defer_uncorroborated_first_seen = False
         if snap_max > prior_max:
             at_max = [c for c in cands if c[1] == snap_max]
             top_at_max = [c for c in at_max if c[0]]
-            mut_at_max = [c for c in at_max if c[3] is not None and c[2] != c[3]]
+            mut_at_max = [c for c in at_max if c[3] is not None and c[2] != c[3] and c[2] != cur_val]
             pick = (top_at_max or mut_at_max or at_max)[0]
             chosen = pick[2]
-            has_Chosen = True
+            has_chosen = True
         else:
-            mutated = [c for c in cands if c[3] is not None and c[2] != c[3]]
+            mutated = [c for c in cands if c[3] is not None and c[2] != c[3] and c[2] != cur_val]
             if mutated:
                 ts_mut = [c for c in mutated if snap_max > 0 and c[1] == snap_max]
                 top_mut = [c for c in mutated if c[0]]
                 chosen = (ts_mut or top_mut or mutated)[0][2]
-                has_Chosen = True
+                has_chosen = True
             else:
-                new_top = [c for c in cands if c[0] and c[3] is None and c[2] != cur_val]
-                new_ts_corroboration = snap_max > 0 and any(
-                    not c[0] and c[3] is None and c[1] == snap_max and c[2] == cur_val for c in cands
-                )
-                if new_top and not new_ts_corroboration:
-                    chosen = new_top[0][2]
-                    has_Chosen = True
+                has_corroboration = cur_val is not None and any(c[2] == cur_val for c in cands)
+                if has_corroboration:
+                    defer_uncorroborated_first_seen = True
                 else:
-                    has_corroboration = cur_val is not None and any(c[2] == cur_val for c in cands)
-                    if not has_corroboration:
-                        first_seen = [c for c in cands if c[3] is None and c[2] != cur_val]
-                        if first_seen:
-                            ts_fs = [c for c in first_seen if snap_max > 0 and c[1] == snap_max]
-                            top_fs = [c for c in first_seen if c[0]]
-                            chosen = (ts_fs or top_fs or first_seen)[0][2]
-                            has_Chosen = True
+                    first_seen = [
+                        c for c in cands if c[3] is None and c[2] != cur_val and (cur_val is None or c[0] or c[1] == 0)
+                    ]
+                    if first_seen:
+                        ts_fs = [c for c in first_seen if snap_max > 0 and c[1] == snap_max]
+                        top_fs = [c for c in first_seen if c[0]]
+                        chosen = (ts_fs or top_fs or first_seen)[0][2]
+                        has_chosen = True
 
-        if has_Chosen:
+        for c in cands:
+            if c[3] is None:
+                if not (defer_uncorroborated_first_seen and c[2] != cur_val):
+                    ref_seen[c[4]] = c[2]
+
+        if has_chosen:
             files_by_id[fid][k] = chosen
         if snap_max > prior_max:
             max_fts_map[fkey] = snap_max

@@ -741,6 +741,12 @@ console.log(JSON.stringify({
             "text": "F6@200",
             "files": [{"id": "F6", "name": "f6-old.txt", "updated": 200}],
         }
+        state1["messages"]["C1"]["1700000007.250000"] = {
+            "ts": "1700000007.250000",
+            "user": "U1",
+            "text": "F6 stale@100",
+            "files": [{"id": "F6", "name": "f6-very-old.txt", "updated": 100}],
+        }
         cli.merge_state(archive, state1, "2026-12-01-000000", "/snap1")
 
         cli.merge_state(
@@ -767,10 +773,10 @@ console.log(JSON.stringify({
                             "text": "second ref with stale inline copy",
                             "files": [{"id": "F1", "name": "notes.txt"}],
                         },
-                        "1700000007.000100": {
-                            "ts": "1700000007.000100",
+                        "1700000007.250000": {
+                            "ts": "1700000007.250000",
                             "user": "U1",
-                            "text": "F6 unchanged inline@200",
+                            "text": "F6 inline corrects stale@100 to f6-old@200",
                             "files": [{"id": "F6", "name": "f6-old.txt", "updated": 200}],
                         },
                         "1700000008.000100": {"ts": "1700000008.000100", "user": "U1", "text": "F7 stale first", "files": [{"id": "F7", "name": "f7-stale.txt"}]},
@@ -821,13 +827,33 @@ console.log(JSON.stringify({
             {
                 "messages": {
                     "C1": {
-                        "1700000006.500000": {"ts": "1700000006.500000", "user": "U1", "text": "repeated sibling F4@200", "files": [{"id": "F4", "name": "f4-v1.txt", "updated": 200}]}
+                        "1700000006.500000": {"ts": "1700000006.500000", "user": "U1", "text": "repeated sibling F4@200", "files": [{"id": "F4", "name": "f4-v1.txt", "updated": 200}]},
+                        "1700000007.500000": {"ts": "1700000007.500000", "user": "U1", "text": "F7 equal-ts stale inline", "files": [{"id": "F7", "name": "f7-equal-ts-stale.txt", "updated": 200}]},
+                        "1700000016.000100": {"ts": "1700000016.000100", "user": "U1", "text": "F8 inline@200", "files": [{"id": "F8", "name": "f8-cur.txt", "updated": 200}]},
                     }
-                }
+                },
             },
             "2026-12-11-000000",
             "/snap3b",
         )
+        cli.merge_state(
+            archive,
+            {
+                "files": {"F8": {"id": "F8", "name": "f8-later-top.txt"}},
+                "messages": {"C1": {"1700000016.000100": {"ts": "1700000016.000100", "user": "U1", "text": "F8 inline@200", "files": [{"id": "F8", "name": "f8-cur.txt", "updated": 200}]}}},
+            },
+            "2026-12-12-000000",
+            "/snap3c",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000016.000100"]["files"][0]["name"], "f8-cur.txt")
+        cli.merge_state(
+            archive,
+            {"files": {"F8": {"id": "F8", "name": "f8-later-top.txt"}}, "messages": {}},
+            "2026-12-13-000000",
+            "/snap3d",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000016.000100"]["files"][0]["name"], "f8-later-top.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000007.500000"]["files"][0]["name"], "f7-cur.txt")
         u1 = archive["users"]["U1"]
         self.assertEqual(u1["name"], "alice2")
         self.assertEqual(u1["email"], "alice@company.com")
