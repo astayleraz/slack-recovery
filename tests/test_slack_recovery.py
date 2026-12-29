@@ -866,15 +866,19 @@ console.log(JSON.stringify({
             "2026-12-13-000000",
             "/snap3d",
         )
+        self.assertEqual(archive["messages"]["C1"]["1700000018.000100"]["files"][0]["name"], "f11-new.txt")
         cli.merge_state(
             archive,
-            {"messages": {"C1": {"1700000017.500000": {"ts": "1700000017.500000", "user": "U1", "text": "F10 rejected stale alone", "files": [{"id": "F10", "name": "f10-stale.txt"}]}}}},
+            {
+                "files": {"F11": {"id": "F11", "name": "f11-old.txt"}},
+                "messages": {"C1": {"1700000017.500000": {"ts": "1700000017.500000", "user": "U1", "text": "F10 rejected stale alone", "files": [{"id": "F10", "name": "f10-stale.txt"}]}}},
+            },
             "2026-12-14-000000",
             "/snap3e",
         )
         self.assertEqual(archive["messages"]["C1"]["1700000017.000100"]["files"][0]["name"], "f10-cur.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000017.500000"]["files"][0]["name"], "f10-cur.txt")
-        self.assertEqual(archive["messages"]["C1"]["1700000018.000100"]["files"][0]["name"], "f11-new.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000018.000100"]["files"][0]["name"], "f11-old.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000007.500000"]["files"][0]["name"], "f7-cur.txt")
         u1 = archive["users"]["U1"]
         self.assertEqual(u1["name"], "alice2")

@@ -785,7 +785,7 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                 top_mut = [c for c in mutated if c[0]]
                 chosen_cand = (ts_mut or top_mut or mutated)[0]
             else:
-                new_top = [c for c in cands if c[0] and c[3] is None and c[2] != cur_val and c[2] not in sup]
+                new_top = [c for c in cands if c[0] and c[3] is None and c[2] != cur_val]
                 first_seen_ts_corroboration = snap_max > 0 and any(
                     not c[0] and c[3] is None and c[1] == snap_max and c[2] == cur_val for c in cands
                 )
