@@ -1,5 +1,5 @@
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
@@ -32,7 +32,14 @@ classifiers = [
   "Topic :: System :: Recovery Tools",
 ]
 dependencies = [
-  "ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git",
+  "ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git@ba41fda2cb9332bf4d94fd96294b3e4b34f2d9ec",
+]
+
+# ccl_chromium_reader declares an unpinned git URL for ccl_simplesnappy; pin it via uv overrides
+# (putting a second direct URL in [project].dependencies triggers pip ResolutionImpossible).
+[tool.uv]
+override-dependencies = [
+  "ccl_simplesnappy @ git+https://github.com/cclgroupltd/ccl_simplesnappy.git@3d085230baa8c46cf2090ebba29bf6e8eab31087",
 ]
 
 [project.urls]

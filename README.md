@@ -63,7 +63,7 @@ Even when Chromium's LevelDB index points to an older garbage-collected blob ID,
 
 Pass one or more paths of any of the following kinds:
 
-- **macOS Time Machine volume**: `/Volumes/Backups of ...` (automatically discovers APFS snapshots mounted under `/Volumes/.timemachine/.../*.backup` as well as legacy HFS+ `Backups.backupdb`)
+- **macOS Time Machine volume**: `/Volumes/Backups of ...` (automatically discovers already-mounted APFS snapshots under `/Volumes/.timemachine/.../*.backup`, temporarily mounts any unmounted APFS snapshots read-only via `mount_apfs`, and supports legacy HFS+ `Backups.backupdb`)
 - **Mounted external drive or cloned OS volume**: `/Volumes/OldMacintoshHD`, `D:\`, `/mnt/old-disk`
 - **User home directory**: `~`, `/Users/alice`, `C:\Users\alice`, `/home/alice`
 - **Slack data directory directly**:

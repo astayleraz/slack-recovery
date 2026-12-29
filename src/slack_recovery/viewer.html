@@ -58,6 +58,14 @@ mark{background:#ffd54a;color:#000;border-radius:2px}
 const A = JSON.parse(document.getElementById("data").textContent) || {users:{},channels:{},messages:{},teams:{},sources:[]};
 const $ = s => document.querySelector(s);
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const unent = s => String(s ?? "")
+  .replace(/&lt;/g, "<")
+  .replace(/&gt;/g, ">")
+  .replace(/&quot;/g, '"')
+  .replace(/&#39;/g, "'")
+  .replace(/&#(\d+);/g, (m, n) => { const cp = +n; return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m; })
+  .replace(/&amp;/g, "&");
+const safeHref = u => /^(https?:\/\/|mailto:|tel:)/i.test(String(u || "")) ? String(u) : "";
 const U = A.users, C = A.channels, M = A.messages;
 const byName = {}; for (const u of Object.values(U)) if (u.name) byName[u.name] = u;
 const uname = id => { const u = U[id]; return u ? (u.display_name || u.real_name || u.name || id) : id; };
@@ -79,31 +87,51 @@ function chanTitle(c) {
   return "#" + c.name;
 }
 
-// Slack mrkdwn → HTML. Slack already escapes &, <, > in message text; tokens use <...>.
+function highlightHTML(html, hlq) {
+  if (!hlq) return html;
+  const re = new RegExp(String(hlq).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  return html.split(/(<[^>]+>)/g).map((seg, idx) => {
+    if (idx % 2 === 1 || !seg) return seg;
+    const plain = unent(seg);
+    let pos = 0, m, out = "";
+    re.lastIndex = 0;
+    while ((m = re.exec(plain))) {
+      if (!m[0]) break;
+      out += esc(plain.slice(pos, m.index)) + "<mark>" + esc(m[0]) + "</mark>";
+      pos = m.index + m[0].length;
+    }
+    return pos ? out + esc(plain.slice(pos)) : seg;
+  }).join("");
+}
+
+// Slack mrkdwn -> safe HTML. Escapes any raw < or > outside valid <...> Slack tokens.
 function mrkdwn(t, hlq) {
   if (!t) return "";
   const parts = []; let last = 0;
   const tokRe = /<([^<>]+)>/g; let m;
   const inline = s => {
-    s = s.replace(/&(?!amp;|lt;|gt;|quot;|#\d+;)/g, "&amp;").replace(/"/g, "&quot;");
+    s = s.replace(/&(?!amp;|lt;|gt;|quot;|#39;|#\d+;)/g, "&amp;")
+         .replace(/</g, "&lt;")
+         .replace(/>/g, "&gt;")
+         .replace(/"/g, "&quot;");
     s = s.replace(/```([\s\S]*?)```/g, (_, x) => `<pre>${x}</pre>`)
          .replace(/`([^`\n]+)`/g, "<code>$1</code>")
          .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<b>$2</b>")
          .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
          .replace(/(^|[\s(])~([^~\n]+)~(?=[\s).,!?:;]|$)/g, "$1<s>$2</s>")
          .replace(/^&gt; ?(.*)$/gm, '<span class="att">$1</span>');
-    if (hlq) s = s.replace(new RegExp("(" + hlq.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + ")(?![^<]*>)", "gi"), "<mark>$1</mark>");
-    return s;
+    return highlightHTML(s, hlq);
   };
   while ((m = tokRe.exec(t))) {
     parts.push(inline(t.slice(last, m.index)));
     const [target, label] = m[1].split("|");
-    const rawUrl = target.replace(/&amp;/g, "&");
-    if (target[0] === "@") parts.push(`<span class="mention" data-user="${esc(target.slice(1))}">@${esc(label || uname(target.slice(1)))}</span>`);
-    else if (target[0] === "#") parts.push(`<span class="mention" data-chan="${esc(target.slice(1))}">#${esc(label || (C[target.slice(1)] || {}).name || target.slice(1))}</span>`);
+    const rawUrl = unent(target);
+    const href = safeHref(rawUrl);
+    if (target[0] === "@") parts.push(`<span class="mention" data-user="${esc(target.slice(1))}">@${highlightHTML(esc(unent(label || uname(target.slice(1)))), hlq)}</span>`);
+    else if (target[0] === "#") parts.push(`<span class="mention" data-chan="${esc(target.slice(1))}">#${highlightHTML(esc(unent(label || (C[target.slice(1)] || {}).name || target.slice(1))), hlq)}</span>`);
     else if (target[0] === "!") parts.push(`<span class="mention">@${esc((label || target.slice(1)).replace(/^subteam\^\w+/, "group"))}</span>`);
-    else if (/^(https?:\/\/|mailto:|tel:)/i.test(rawUrl)) parts.push(`<a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer">${label ? inline(label) : esc(rawUrl)}</a>`);
-    else parts.push(esc(m[0]));
+    else if (href) parts.push(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label ? inline(label) : highlightHTML(esc(href), hlq)}</a>`);
+    else parts.push(highlightHTML(esc(unent(m[0])), hlq));
     last = tokRe.lastIndex;
   }
   parts.push(inline(t.slice(last)));
@@ -113,7 +141,11 @@ function mrkdwn(t, hlq) {
 function msgHTML(m, cid, hlq, isReply) {
   const name = m.user ? uname(m.user) : (m.username || "unknown");
   const files = (m.files || []).map(f => `<span class="file">📎 ${esc(f.title || f.name || f.id)}${f.pretty_type ? ` <span class="meta">${esc(f.pretty_type)}</span>` : ""}</span>`).join("");
-  const atts = (m.attachments || []).map(a => `<div class="att">${a.author_name ? `<b>${esc(a.author_name)}</b>\n` : ""}${a.title ? (a.title_link ? `<a href="${esc(a.title_link)}" target="_blank" rel="noopener noreferrer">${esc(a.title)}</a>` : `<b>${esc(a.title)}</b>`) + "\n" : ""}${mrkdwn(a.text || a.fallback || "", hlq)}</div>`).join("");
+  const atts = (m.attachments || []).map(a => {
+    const link = safeHref(a.title_link);
+    const title = a.title ? (link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${highlightHTML(esc(unent(a.title)), hlq)}</a>` : `<b>${highlightHTML(esc(unent(a.title)), hlq)}</b>`) + "\n" : "";
+    return `<div class="att">${a.author_name ? `<b>${esc(a.author_name)}</b>\n` : ""}${title}${mrkdwn(a.text || a.fallback || "", hlq)}</div>`;
+  }).join("");
   const replies = !isReply && threads[cid] && threads[cid][m.ts] ? threads[cid][m.ts] : [];
   const thr = !isReply && (m.reply_count || replies.length)
     ? `<div class="thr" data-thread="${esc(m.ts)}">💬 ${m.reply_count || replies.length} repl${(m.reply_count || replies.length) === 1 ? "y" : "ies"}${replies.length < (m.reply_count || 0) ? ` · ${replies.length} cached` : ""}</div><div class="replies" id="r-${esc(cid)}-${esc(m.ts).replace(".", "_")}" hidden></div>` : "";
@@ -133,6 +165,12 @@ const convs = Object.keys(M).map(cid => ({cid, c: C[cid] || {id: cid, name: cid,
   .sort((a, b) => b.last - a.last);
 
 let mode = "conv", current = null, searching = false;
+function syncModeUI() {
+  $("#tConv").classList.toggle("on", mode === "conv");
+  $("#tPeople").classList.toggle("on", mode === "people");
+  $("#q").placeholder = mode === "people" ? "Search people, titles, emails…" : "Search messages…";
+}
+
 function renderNav() {
   const q = $("#q").value.trim().toLowerCase();
   if (mode === "people") { $("#nav").innerHTML = ""; renderPeople(q); return; }
@@ -164,7 +202,7 @@ function renderConvBody(cid, focusTs) {
 }
 
 function openConv(cid, focusTs) {
-  current = cid; mode = "conv"; searching = false; $("#q").value = ""; renderNav();
+  current = cid; mode = "conv"; searching = false; $("#q").value = ""; syncModeUI(); renderNav();
   renderConvBody(cid, focusTs);
 }
 
@@ -177,7 +215,12 @@ function toggleThread(cid, ts, forceOpen) {
 function renderSearch(q) {
   const hits = [];
   for (const [cid, msgs] of Object.entries(M)) for (const m of msgs) {
-    const hay = (m.text + " " + (m.attachments || []).map(a => (a.title || "") + " " + (a.text || a.fallback || "")).join(" ") + " " + uname(m.user) + " " + (m.files || []).map(f => f.name || f.title || "").join(" ")).toLowerCase();
+    const hay = unent(
+      m.text + " " +
+      (m.attachments || []).map(a => (a.title || "") + " " + (a.text || a.fallback || "")).join(" ") + " " +
+      uname(m.user) + " " +
+      (m.files || []).map(f => f.name || f.title || "").join(" ")
+    ).toLowerCase();
     if (hay.includes(q)) hits.push([cid, m]);
   }
   hits.sort((a, b) => b[1].ts - a[1].ts);
@@ -238,7 +281,14 @@ document.addEventListener("click", e => {
 });
 $("#dlg").addEventListener("click", e => { if (e.target === $("#dlg")) $("#dlg").close(); });
 let timer; $("#q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(renderNav, 150); });
-const setMode = m => { mode = m; $("#tConv").classList.toggle("on", m === "conv"); $("#tPeople").classList.toggle("on", m === "people"); $("#q").placeholder = m === "people" ? "Search people, titles, emails…" : "Search messages…"; $("#q").value = ""; if (m === "conv") { renderNav(); if (current) openConv(current); else $("#body").innerHTML = `<div class="empty">Pick a conversation, or search.</div>`, $("#hdr").innerHTML = ""; } else renderNav(); };
+const setMode = m => {
+  mode = m; searching = false; $("#q").value = ""; syncModeUI();
+  if (m === "conv") {
+    renderNav();
+    if (current) renderConvBody(current);
+    else { $("#hdr").innerHTML = ""; $("#body").innerHTML = `<div class="empty">Pick a conversation, or search.</div>`; }
+  } else renderNav();
+};
 $("#tConv").onclick = () => setMode("conv"); $("#tPeople").onclick = () => setMode("people");
 
 const team = Object.values(A.teams)[0];

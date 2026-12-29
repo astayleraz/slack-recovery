@@ -1,7 +1,11 @@
 # /// script
 # requires-python = ">=3.10"
 # dependencies = [
-#   "ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git",
+#   "ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git@ba41fda2cb9332bf4d94fd96294b3e4b34f2d9ec",
+# ]
+# [tool.uv]
+# override-dependencies = [
+#   "ccl_simplesnappy @ git+https://github.com/cclgroupltd/ccl_simplesnappy.git@3d085230baa8c46cf2090ebba29bf6e8eab31087",
 # ]
 # ///
 """slack-recovery: recover cached Slack messages and people from a drive or backup.
@@ -24,12 +28,14 @@ backup volume, or a mounted Time Machine snapshot. Everything stays local.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import csv
 import datetime as dt
 import hashlib
 import io
 import json
 import os
+import plistlib
 import re
 import stat
 import subprocess
@@ -63,20 +69,47 @@ SNAP_RE = re.compile(r"(\d{4}-\d{2}-\d{2}-\d{6})")
 HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
+def _record_warning(msg: str, warnings: list[str] | None) -> None:
+    print(f"! warning: {msg}", file=sys.stderr)
+    if warnings is not None:
+        warnings.append(msg)
+
+
 # ---------------------------------------------------------------- discovery
 def is_slack_dir(p: Path) -> bool:
     return (p / "IndexedDB").is_dir() and any((p / "IndexedDB").glob("*slack.com*.indexeddb.*"))
 
 
-def _timemachine_snapshot_mounts(vol_root: Path, mount_output: str | None = None) -> list[Path]:
-    """Return mounted /Volumes/.timemachine snapshot roots belonging specifically to vol_root."""
+def _safe_is_slack_dir(p: Path, warnings: list[str] | None = None) -> bool:
+    try:
+        return is_slack_dir(p)
+    except PermissionError as exc:
+        _record_warning(f"permission denied: {p} ({exc}; grant Full Disk Access to your terminal)", warnings)
+        return False
+
+
+def _is_timemachine_volume(root: Path) -> bool:
+    try:
+        return (
+            str(root).startswith("/Volumes/")
+            and (
+                "Backups of " in root.name
+                or (root / "backup_manifest.plist").exists()
+                or any(root.glob("*.previous"))
+            )
+        )
+    except OSError:
+        return False
+
+
+def _timemachine_mounted_map(vol_root: Path, mount_output: str | None = None) -> tuple[str | None, dict[str, Path]]:
     if mount_output is None:
         if sys.platform != "darwin":
-            return []
+            return None, {}
         try:
             res = subprocess.run(["mount"], capture_output=True, text=True, check=False)
         except OSError:
-            return []
+            return None, {}
         mount_output = res.stdout
 
     target = str(vol_root.resolve())
@@ -91,12 +124,100 @@ def _timemachine_snapshot_mounts(vol_root: Path, mount_output: str | None = None
         if mp == target:
             dev = spec
     if not dev:
-        return []
+        return None, {}
     suffix = f"@{dev}"
-    return [Path(mp) for spec, mp in entries if spec.endswith(suffix) and mp.startswith("/Volumes/.timemachine/")]
+    mounted: dict[str, Path] = {}
+    for spec, mp in entries:
+        if spec.endswith(suffix):
+            snap_name = spec[: -len(suffix)]
+            mounted[snap_name] = Path(mp)
+    return dev, mounted
 
 
-def _iter_homes(base: Path) -> list[Path]:
+def _timemachine_snapshot_mounts(vol_root: Path, mount_output: str | None = None) -> list[Path]:
+    """Return mounted /Volumes/.timemachine snapshot roots belonging specifically to vol_root."""
+    _dev, mounted = _timemachine_mounted_map(vol_root, mount_output=mount_output)
+    return [mp for mp in mounted.values() if str(mp).startswith("/Volumes/.timemachine/")]
+
+
+def _list_apfs_timemachine_snapshots(vol_root: Path) -> list[str]:
+    if sys.platform != "darwin":
+        return []
+    try:
+        res = subprocess.run(
+            ["diskutil", "apfs", "listSnapshots", "-plist", str(vol_root)],
+            capture_output=True,
+            check=False,
+        )
+    except OSError:
+        return []
+    if res.returncode != 0 or not res.stdout:
+        return []
+    try:
+        pl = plistlib.loads(res.stdout)
+    except Exception:  # noqa: BLE001
+        return []
+    names: list[str] = []
+    for item in pl.get("Snapshots") or []:
+        if isinstance(item, dict):
+            name = item.get("SnapshotName")
+            if isinstance(name, str) and name.startswith("com.apple.TimeMachine."):
+                names.append(name)
+    return names
+
+
+@contextlib.contextmanager
+def _open_timemachine_snapshots(vol_root: Path, warnings: list[str] | None = None):
+    """Yield (extra_roots, temp_root_prefix) including temporarily read-only-mounted APFS snapshots."""
+    _dev, mounted = _timemachine_mounted_map(vol_root)
+    resolved_vol = vol_root.resolve()
+    extra_roots: list[Path] = [mp for mp in mounted.values() if mp != resolved_vol]
+    all_snaps = _list_apfs_timemachine_snapshots(vol_root)
+    unmounted = [s for s in all_snaps if s not in mounted]
+    if not unmounted:
+        yield extra_roots, None
+        return
+
+    tmp_parent = Path(tempfile.mkdtemp(prefix="slack-tm-"))
+    temp_mounts: list[Path] = []
+    try:
+        for snap in sorted(unmounted):
+            mnt = tmp_parent / snap
+            mnt.mkdir(mode=0o700, exist_ok=True)
+            try:
+                res = subprocess.run(
+                    ["mount_apfs", "-o", "rdonly,nobrowse", "-s", snap, str(vol_root), str(mnt)],
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+            except OSError as exc:
+                res = None
+                err = str(exc)
+            else:
+                err = (res.stderr or res.stdout or f"exit {res.returncode}").strip()
+            if res is not None and res.returncode == 0:
+                temp_mounts.append(mnt)
+                extra_roots.append(mnt)
+            else:
+                _record_warning(f"unmounted snapshot {snap} on {vol_root} could not be mounted ({err})", warnings)
+        yield extra_roots, tmp_parent
+    finally:
+        for mnt in reversed(temp_mounts):
+            um = subprocess.run(["umount", str(mnt)], capture_output=True, check=False)
+            if um.returncode != 0:
+                subprocess.run(["diskutil", "unmount", "force", str(mnt)], capture_output=True, check=False)
+            try:
+                mnt.rmdir()
+            except OSError:
+                pass
+        try:
+            tmp_parent.rmdir()
+        except OSError:
+            pass
+
+
+def _iter_homes(base: Path, warnings: list[str] | None = None) -> list[Path]:
     """Expand HOME_PATTERNS relative to base while treating base itself literally (no glob metachar expansion)."""
     homes: list[Path] = []
     for hp in HOME_PATTERNS:
@@ -106,28 +227,15 @@ def _iter_homes(base: Path) -> list[Path]:
             try:
                 homes.extend(base.glob(hp))
             except PermissionError as exc:
-                print(f"! permission denied: {base} ({exc})", file=sys.stderr)
+                _record_warning(f"permission denied: {base} ({exc})", warnings)
     return homes
 
 
-def find_slack_dirs(root: Path) -> list[Path]:
-    root = root.expanduser()
+def _collect_slack_dirs(scan_roots: list[Path], direct: list[Path], warnings: list[str] | None = None) -> list[Path]:
     found: list[Path] = []
-    candidates = [root] if is_slack_dir(root) else []
-    scan_roots = [root]
-    is_tm_vol = (
-        str(root).startswith("/Volumes/")
-        and (
-            "Backups of " in root.name
-            or (root / "backup_manifest.plist").exists()
-            or any(root.glob("*.previous"))
-        )
-    )
-    if is_tm_vol:
-        scan_roots.extend(_timemachine_snapshot_mounts(root))
-
+    candidates = list(direct)
     for base in scan_roots:
-        for home in _iter_homes(base):
+        for home in _iter_homes(base, warnings=warnings):
             for rel in SLACK_REL:
                 candidates.append(home / rel)
 
@@ -139,9 +247,42 @@ def find_slack_dirs(root: Path) -> list[Path]:
                 if key not in seen:
                     seen.add(key)
                     found.append(c)
-        except PermissionError:
-            print(f"! permission denied: {c} (grant Full Disk Access to your terminal)", file=sys.stderr)
+        except PermissionError as exc:
+            _record_warning(f"permission denied: {c} ({exc}; grant Full Disk Access to your terminal)", warnings)
     return found
+
+
+def find_slack_dirs(root: Path) -> list[Path]:
+    root = root.expanduser()
+    direct = [root] if _safe_is_slack_dir(root) else []
+    scan_roots = [root]
+    if _is_timemachine_volume(root):
+        scan_roots.extend(_timemachine_snapshot_mounts(root))
+    return _collect_slack_dirs(scan_roots, direct)
+
+
+@contextlib.contextmanager
+def open_slack_dirs(root: Path, warnings: list[str] | None = None):
+    """Yield (slack_dirs, display_path_fn), temporarily mounting unmounted APFS Time Machine snapshots on macOS."""
+    root = root.expanduser()
+    direct = [root] if _safe_is_slack_dir(root, warnings=warnings) else []
+    if _is_timemachine_volume(root):
+        with _open_timemachine_snapshots(root, warnings=warnings) as (extra, tmp_parent):
+            dirs = _collect_slack_dirs([root, *extra], direct, warnings=warnings)
+            tmp_prefix = (str(tmp_parent) + os.sep) if tmp_parent else None
+            tmp_res_prefix = (str(tmp_parent.resolve()) + os.sep) if tmp_parent else None
+
+            def _display(p: Path) -> str:
+                s = str(p)
+                if tmp_prefix and s.startswith(tmp_prefix):
+                    return f"{root}{os.sep}{s[len(tmp_prefix):]}"
+                if tmp_res_prefix and s.startswith(tmp_res_prefix):
+                    return f"{root}{os.sep}{s[len(tmp_res_prefix):]}"
+                return s
+
+            yield dirs, _display
+    else:
+        yield _collect_slack_dirs([root], direct, warnings=warnings), str
 
 
 def snapshot_label(path: Path, blob: Path) -> str:
@@ -156,17 +297,31 @@ def _blob_number(blob: Path) -> int:
     return int(blob.name, 16) if HEX_RE.match(blob.name) else -1
 
 
-def iter_blob_candidates(slack_dir: Path):
-    """Yield lightweight (mtime_ns, blob_num, blob_path) tuples for candidate Blink blobs."""
-    for blob_dir in (slack_dir / "IndexedDB").glob("*slack.com*.indexeddb.blob"):
-        for f in blob_dir.rglob("*"):
-            try:
-                st = f.stat()
-            except OSError:
-                continue
-            if not stat.S_ISREG(st.st_mode) or st.st_size < 4:
-                continue
-            yield st.st_mtime_ns, _blob_number(f), f
+def iter_blob_candidates(slack_dir: Path, warnings: list[str] | None = None):
+    """Yield lightweight (mtime_ns, blob_num, rel_blob, blob_path) tuples for candidate Blink blobs."""
+    idb = slack_dir / "IndexedDB"
+    try:
+        blob_dirs = list(idb.glob("*slack.com*.indexeddb.blob"))
+    except OSError as exc:
+        _record_warning(f"unreadable IndexedDB directory {idb}: {exc}", warnings)
+        return
+    for blob_dir in blob_dirs:
+        def _on_walk_err(err: OSError) -> None:
+            _record_warning(f"unreadable path {err.filename or blob_dir}: {err}", warnings)
+
+        for dirpath, _dirnames, filenames in os.walk(blob_dir, onerror=_on_walk_err):
+            dp = Path(dirpath)
+            for fn in filenames:
+                f = dp / fn
+                try:
+                    st = f.stat()
+                except OSError as exc:
+                    _record_warning(f"unreadable blob {f}: {exc}", warnings)
+                    continue
+                if not stat.S_ISREG(st.st_mode) or st.st_size < 4:
+                    continue
+                rel = f.relative_to(idb).as_posix()
+                yield st.st_mtime_ns, _blob_number(f), rel, f
 
 
 # ---------------------------------------------------------------- decoding
@@ -352,51 +507,63 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
 
 
 def build_archive(roots: list[Path]) -> dict:
-    archive = {"generated_at": dt.datetime.now().isoformat(timespec="seconds"), "sources": [], "teams": {}, "users": {}, "channels": {}, "messages": {}}
-    candidates: list[tuple[str, int, int, str, str, Path]] = []
-    for root in roots:
-        dirs = find_slack_dirs(root)
-        if not dirs:
-            print(f"- no Slack data found under {root}", file=sys.stderr)
-        for d in dirs:
-            for mtime_ns, blob_num, blob in iter_blob_candidates(d):
-                label = snapshot_label(d, blob)
-                candidates.append((label, mtime_ns, blob_num, str(blob), str(d), blob))
+    warnings: list[str] = []
+    archive = {
+        "generated_at": dt.datetime.now().isoformat(timespec="seconds"),
+        "sources": [],
+        "warnings": warnings,
+        "teams": {},
+        "users": {},
+        "channels": {},
+        "messages": {},
+    }
+    with contextlib.ExitStack() as stack:
+        candidates: list[tuple[str, int, int, str, str, str, Path]] = []
+        for root in roots:
+            dirs, display_path = stack.enter_context(open_slack_dirs(root, warnings=warnings))
+            if not dirs:
+                print(f"- no Slack data found under {root}", file=sys.stderr)
+            for d in dirs:
+                disp = display_path(d)
+                for mtime_ns, blob_num, rel_blob, blob in iter_blob_candidates(d, warnings=warnings):
+                    label = snapshot_label(Path(disp), blob)
+                    candidates.append((label, mtime_ns, blob_num, rel_blob, str(blob), disp, blob))
 
-    # Stream in chronological order (oldest snapshot first; within a snapshot by blob mtime then
-    # Chromium's hex blob counter) without retaining multiple decoded Redux states in memory.
-    invalid_digests: set[str] = set()
-    seen_label_digest: set[tuple[str, str]] = set()
-    prev_digest: str | None = None
-    for label, _mtime_ns, _blob_num, _blob_str, src, blob in sorted(candidates, key=lambda x: x[:4]):
-        try:
-            raw = blob.read_bytes()
-        except OSError:
-            continue
-        if len(raw) < 4 or raw[0] != 0xFF:
-            continue
-        digest = hashlib.sha256(raw).hexdigest()
-        if digest in invalid_digests or (label, digest) in seen_label_digest:
-            continue
-        if digest == prev_digest:
-            seen_label_digest.add((label, digest))
-            continue
-        try:
-            state = decode_blob(raw)
-        except Exception as e:  # noqa: BLE001 - non-Redux IndexedDB blobs are skipped
-            print(f"  skip {blob.name}: {e.__class__.__name__}", file=sys.stderr)
-            invalid_digests.add(digest)
-            continue
-        finally:
-            del raw
-        if not (isinstance(state, dict) and "messages" in state and "members" in state):
-            invalid_digests.add(digest)
-            continue
-        seen_label_digest.add((label, digest))
-        prev_digest = digest
-        merge_state(archive, state, label, src)
-        print(f"+ {label}: {src}", file=sys.stderr)
-        del state
+        # Stream in chronological order (oldest snapshot first; within a snapshot by blob mtime then
+        # Chromium's hex blob counter) without retaining multiple decoded Redux states in memory.
+        invalid_digests: set[str] = set()
+        seen_mount_blobs: set[tuple[str, str, str]] = set()
+        prev_digest: str | None = None
+        for label, _mtime_ns, _blob_num, rel_blob, _blob_str, src, blob in sorted(candidates, key=lambda x: x[:5]):
+            try:
+                raw = blob.read_bytes()
+            except OSError as exc:
+                _record_warning(f"unreadable blob {blob}: {exc}", warnings)
+                continue
+            if len(raw) < 4 or raw[0] != 0xFF:
+                continue
+            digest = hashlib.sha256(raw).hexdigest()
+            mount_key = (label, rel_blob, digest)
+            if digest in invalid_digests or mount_key in seen_mount_blobs:
+                continue
+            seen_mount_blobs.add(mount_key)
+            if digest == prev_digest:
+                continue
+            try:
+                state = decode_blob(raw)
+            except Exception as e:  # noqa: BLE001 - non-Redux IndexedDB blobs are skipped
+                print(f"  skip {blob.name}: {e.__class__.__name__}", file=sys.stderr)
+                invalid_digests.add(digest)
+                continue
+            finally:
+                del raw
+            if not (isinstance(state, dict) and "messages" in state and "members" in state):
+                invalid_digests.add(digest)
+                continue
+            prev_digest = digest
+            merge_state(archive, state, label, src)
+            print(f"+ {label}: {src}", file=sys.stderr)
+            del state
 
     for cid in list(archive["messages"]):
         archive["messages"][cid] = sorted(archive["messages"][cid].values(), key=lambda m: float(m["ts"]))
@@ -413,8 +580,9 @@ def summarize(a: dict) -> str:
         f = lambda t: dt.datetime.fromtimestamp(t).strftime("%Y-%m-%d")  # noqa: E731
         rng = f", {f(min(tss))} -> {f(max(tss))}"
     emails = sum(1 for u in a["users"].values() if u.get("email"))
+    warn = f"; {len(a['warnings'])} warning(s)" if a.get("warnings") else ""
     return (f"{len(a['sources'])} snapshot(s), {n} messages in {len(a['messages'])} conversations{rng}; "
-            f"{len(a['users'])} people ({emails} with email), {len(a['channels'])} channels known")
+            f"{len(a['users'])} people ({emails} with email), {len(a['channels'])} channels known{warn}")
 
 
 # ---------------------------------------------------------------- private I/O
@@ -438,36 +606,51 @@ def _restrict_windows_acl(path: Path, *, is_dir: bool) -> None:
         raise PermissionError(f"Failed to set owner-only Windows ACL on {path}: {res.stderr.strip()}")
 
 
-def _ensure_private_dir(path: Path) -> None:
-    """Create missing directories with owner-only permissions without modifying pre-existing ones."""
-    if path.is_symlink():
-        raise PermissionError(f"Refusing to use symlinked output directory: {path}")
-    missing: list[Path] = []
+def _ensure_private_dir(path: Path) -> Path:
+    """Create missing directories 0700 while allowing existing directories reached via symlinks (e.g. macOS /tmp)."""
     cur = path.absolute()
-    while not cur.exists() and not cur.is_symlink():
-        missing.append(cur)
+    if cur.exists():
+        if not cur.is_dir():
+            raise NotADirectoryError(f"Output directory path is not a directory: {path}")
+        return cur.resolve()
+
+    missing_names: list[str] = []
+    while not cur.exists():
+        if cur.is_symlink():
+            raise PermissionError(f"Refusing to create directory through dangling symlink: {cur}")
         parent = cur.parent
         if parent == cur:
             break
+        missing_names.append(cur.name)
         cur = parent
-    for d in reversed(missing):
-        d.mkdir(mode=0o700, exist_ok=False)
+
+    if not cur.is_dir():
+        raise NotADirectoryError(f"Output ancestor is not a directory: {cur}")
+    base = cur.resolve()
+    for name in reversed(missing_names):
+        base = base / name
+        if base.is_symlink():
+            raise PermissionError(f"Refusing to traverse symlink while creating directory: {base}")
+        base.mkdir(mode=0o700, exist_ok=False)
         if os.name == "nt":
-            _restrict_windows_acl(d, is_dir=True)
+            _restrict_windows_acl(base, is_dir=True)
         else:
-            os.chmod(d, 0o700)
-            st = d.lstat()
+            os.chmod(base, 0o700)
+            st = base.lstat()
             if not stat.S_ISDIR(st.st_mode) or (stat.S_IMODE(st.st_mode) & 0o077) != 0:
-                raise PermissionError(f"Unable to enforce 0700 permissions on {d}")
+                raise PermissionError(f"Unable to enforce 0700 permissions on {base}")
+    return base
 
 
 def _write_private_text(path: Path, content: str) -> None:
-    """Atomically write content to path with verified owner-only permissions, refusing symlinks."""
+    """Atomically write content to path with verified owner-only permissions, refusing symlinked target files."""
     if path.is_symlink():
         raise PermissionError(f"Refusing to overwrite symlink: {path}")
-    parent = path.absolute().parent
-    _ensure_private_dir(parent)
-    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=parent)
+    real_parent = _ensure_private_dir(path.absolute().parent)
+    target = real_parent / path.name
+    if target.is_symlink():
+        raise PermissionError(f"Refusing to overwrite symlink: {path}")
+    fd, tmp_str = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=real_parent)
     tmp_path = Path(tmp_str)
     try:
         if os.name == "nt":
@@ -483,9 +666,9 @@ def _write_private_text(path: Path, content: str) -> None:
             with os.fdopen(fd, "w", encoding="utf-8", newline="") as fh:
                 fd = -1
                 fh.write(content)
-        if path.is_symlink():
+        if path.is_symlink() or target.is_symlink():
             raise PermissionError(f"Refusing to overwrite symlink: {path}")
-        os.replace(tmp_path, path)
+        os.replace(tmp_path, target)
     except BaseException:
         if fd >= 0:
             os.close(fd)
@@ -500,6 +683,15 @@ def _has_person_identity(u: dict) -> bool:
     return bool(u and not u.get("is_bot") and any(u.get(k) for k in ("real_name", "display_name", "name", "email", "phone")))
 
 
+def _csv_safe(value: str) -> str:
+    """Neutralize spreadsheet formula interpretation (=, +, -, @, tab, CR) so values and +phones display safely."""
+    if not value:
+        return ""
+    if value[0] in ("=", "+", "-", "@", "\t", "\r") or value.lstrip(" \t\r\n").startswith(("=", "+", "-", "@")):
+        return "'" + value
+    return value
+
+
 def write_people_csv(archive: dict, out: Path) -> Path:
     rows = [u for u in archive["users"].values() if _has_person_identity(u)]
     rows.sort(key=lambda u: (u.get("real_name") or u.get("name") or "").lower())
@@ -509,15 +701,15 @@ def write_people_csv(archive: dict, out: Path) -> Path:
     for u in rows:
         extra = "; ".join(f"{f['label']}: {f['value']}" for f in (u.get("fields") or []))
         w.writerow([
-            u.get("real_name") or "",
-            u.get("display_name") or "",
-            u.get("name") or "",
-            u.get("title") or "",
-            u.get("email") or "",
-            u.get("phone") or "",
-            u.get("tz") or "",
+            _csv_safe(u.get("real_name") or ""),
+            _csv_safe(u.get("display_name") or ""),
+            _csv_safe(u.get("name") or ""),
+            _csv_safe(u.get("title") or ""),
+            _csv_safe(u.get("email") or ""),
+            _csv_safe(u.get("phone") or ""),
+            _csv_safe(u.get("tz") or ""),
             "yes" if u.get("deleted") else "no",
-            extra,
+            _csv_safe(extra),
         ])
     _write_private_text(out, buf.getvalue())
     return out
@@ -526,7 +718,14 @@ def write_people_csv(archive: dict, out: Path) -> Path:
 # ---------------------------------------------------------------- viewer
 def render_html(archive: dict, out: Path) -> Path:
     tpl = (HERE / "viewer.html").read_text(encoding="utf-8")
-    blob = json.dumps(archive, separators=(",", ":")).replace("</", "<\\/")
+    blob = (
+        json.dumps(archive, separators=(",", ":"))
+        .replace("<", "\\u003c")
+        .replace(">", "\\u003e")
+        .replace("&", "\\u0026")
+        .replace("\u2028", "\\u2028")
+        .replace("\u2029", "\\u2029")
+    )
     _write_private_text(out, tpl.replace("/*__ARCHIVE__*/null", blob))
     return out
 
@@ -552,9 +751,10 @@ def main(argv=None):
 
     if a.cmd == "scan":
         for p in a.paths:
-            for d in find_slack_dirs(p):
-                blobs = [b for bd in (d / "IndexedDB").glob("*.indexeddb.blob") for b in bd.rglob("*") if b.is_file()]
-                print(f"{d}\t{len(blobs)} blob(s)")
+            with open_slack_dirs(p) as (dirs, display_path):
+                for d in dirs:
+                    blobs = [b for _m, _n, _rel, b in iter_blob_candidates(d)]
+                    print(f"{display_path(d)}\t{len(blobs)} blob(s)")
         return 0
 
     if a.cmd in ("extract", "run"):
