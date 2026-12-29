@@ -879,6 +879,36 @@ console.log(JSON.stringify({
         self.assertEqual(archive["messages"]["C1"]["1700000017.000100"]["files"][0]["name"], "f10-cur.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000017.500000"]["files"][0]["name"], "f10-cur.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000018.000100"]["files"][0]["name"], "f11-old.txt")
+
+        cli.merge_state(
+            archive,
+            {"messages": {"C1": {"1700000019.000100": {"ts": "1700000019.000100", "user": "U1", "text": "F12@100", "files": [{"id": "F12", "name": "f12-old.txt", "updated": 100}]}}}},
+            "2026-12-14-010000",
+            "/snap3f",
+        )
+        cli.merge_state(
+            archive,
+            {"messages": {"C1": {"1700000019.000100": {"ts": "1700000019.000100", "user": "U1", "text": "F12@200", "files": [{"id": "F12", "name": "f12-new.txt", "updated": 200}]}}}},
+            "2026-12-14-020000",
+            "/snap3g",
+        )
+        cli.merge_state(
+            archive,
+            {
+                "files": {"F12": {"id": "F12", "name": "f12-old.txt"}},
+                "messages": {"C1": {"1700000019.000100": {"ts": "1700000019.000100", "user": "U1", "text": "F12@200", "files": [{"id": "F12", "name": "f12-new.txt", "updated": 200}]}}},
+            },
+            "2026-12-14-030000",
+            "/snap3h",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000019.000100"]["files"][0]["name"], "f12-new.txt")
+        cli.merge_state(
+            archive,
+            {"files": {"F12": {"id": "F12", "name": "f12-old.txt"}}, "messages": {}},
+            "2026-12-14-040000",
+            "/snap3i",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000019.000100"]["files"][0]["name"], "f12-old.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000007.500000"]["files"][0]["name"], "f7-cur.txt")
         u1 = archive["users"]["U1"]
         self.assertEqual(u1["name"], "alice2")

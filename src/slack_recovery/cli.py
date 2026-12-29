@@ -706,6 +706,7 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
     max_fts_map: dict[str, int] = archive.setdefault("_file_max_fts", {})
     superseded_map: dict[str, list[object]] = archive.setdefault("_file_superseded", {})
     top_at_max_map: dict[str, bool] = archive.setdefault("_file_top_at_max", {})
+    pending_top_map: dict[str, object] = archive.setdefault("_file_pending_top", {})
 
     raw_top: dict[tuple[str, str], tuple[int, object]] = {}
     for fid, raw_f in (state.get("files") or {}).items():
@@ -785,13 +786,27 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                 top_mut = [c for c in mutated if c[0]]
                 chosen_cand = (ts_mut or top_mut or mutated)[0]
             else:
-                new_top = [c for c in cands if c[0] and c[3] is None and c[2] != cur_val]
-                first_seen_ts_corroboration = snap_max > 0 and any(
-                    not c[0] and c[3] is None and c[1] == snap_max and c[2] == cur_val for c in cands
-                )
-                if new_top and not first_seen_ts_corroboration:
-                    chosen_cand = new_top[0]
-                else:
+                if any(c[0] and c[2] == cur_val for c in cands):
+                    pending_top_map.pop(fkey, None)
+                pend_v = pending_top_map.get(fkey)
+                new_top = [
+                    c for c in cands if c[0] and c[2] != cur_val and (c[3] is None or (pend_v is not None and c[2] == pend_v))
+                ]
+                if new_top:
+                    tv = new_top[0][2]
+                    any_ts_corroboration = snap_max > 0 and any(
+                        not c[0] and c[1] == snap_max and c[2] == cur_val for c in cands
+                    )
+                    first_seen_ts_corroboration = snap_max > 0 and any(
+                        not c[0] and c[3] is None and c[1] == snap_max and c[2] == cur_val for c in cands
+                    )
+                    blocked = any_ts_corroboration if tv in sup else first_seen_ts_corroboration
+                    if blocked:
+                        pending_top_map[fkey] = tv
+                    else:
+                        chosen_cand = new_top[0]
+                        pending_top_map.pop(fkey, None)
+                if chosen_cand is None:
                     has_corroboration = cur_val is not None and any(c[2] == cur_val for c in cands)
                     if not has_corroboration:
                         cur_top_at_max = top_at_max_map.get(fkey, False)
@@ -809,6 +824,7 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                             chosen_cand = (ts_fs or first_seen)[0]
 
         if chosen_cand is not None:
+            pending_top_map.pop(fkey, None)
             chosen_val = chosen_cand[2]
             if cur_val is not None and cur_val != chosen_val and cur_val not in sup:
                 sup.append(cur_val)
@@ -957,6 +973,7 @@ def build_archive(roots: list[Path]) -> dict:
     archive.pop("_file_max_fts", None)
     archive.pop("_file_superseded", None)
     archive.pop("_file_top_at_max", None)
+    archive.pop("_file_pending_top", None)
     for cid in list(archive["messages"]):
         archive["messages"][cid] = sorted(archive["messages"][cid].values(), key=lambda m: float(m["ts"]))
         if not archive["messages"][cid]:
