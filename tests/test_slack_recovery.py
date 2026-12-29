@@ -719,7 +719,7 @@ console.log(JSON.stringify({
         state1["teams"]["T1"]["profile"]["fields"].append({"id": "Xf2", "label": "Team"})
         state1["members"]["U1"]["profile"]["fields"]["Xf2"] = {"value": "Platform", "alt": ""}
         state1["files"]["F2"] = {"id": "F2", "name": "orphan.pdf", "title": "Orphan", "pretty_type": "PDF", "size": 99}
-        state1["files"]["F3"] = {"id": "F3", "name": "top-old.pdf", "size": 10}
+        state1["files"]["F3"] = {"id": "F3", "name": "top-old.pdf", "size": 10, "updated": 100}
         state1["messages"]["C1"]["1700000005.000100"] = {"ts": "1700000005.000100", "user": "U1", "text": "second ref", "files": ["F1"]}
         state1["messages"]["C1"]["1700000006.000100"] = {
             "ts": "1700000006.000100",
@@ -732,7 +732,11 @@ console.log(JSON.stringify({
         cli.merge_state(
             archive,
             {
-                "files": {"F1": {"id": "F1"}, "F4": {"id": "F4", "name": "f4-stale-top.txt", "updated": 100}},
+                "files": {
+                    "F1": {"id": "F1"},
+                    "F4": {"id": "F4", "name": "f4-stale-top.txt", "updated": 100},
+                    "F5": {"id": "F5", "name": "f5-old-top.txt", "updated": 100},
+                },
                 "members": {"U1": {"id": "U1", "name": "alice2"}},
                 "messages": {
                     "C1": {
@@ -752,8 +756,14 @@ console.log(JSON.stringify({
                         "1700000009.500000": {
                             "ts": "1700000009.500000",
                             "user": "U1",
-                            "text": "first inline ref to F3 renamed",
+                            "text": "first inline ref to F3 renamed without ts",
                             "files": [{"id": "F3", "name": "top-renamed.pdf"}],
+                        },
+                        "1700000009.750000": {
+                            "ts": "1700000009.750000",
+                            "user": "U1",
+                            "text": "inline F5 newer than top-level F5",
+                            "files": [{"id": "F5", "name": "f5-new-inline.txt", "updated": 200}],
                         },
                         "1700000010.000100": {"ts": "1700000010.000100", "user": "U1", "text": "F9 first", "files": [{"id": "F9", "name": "first-f9.txt"}]},
                         "1700000011.000100": {"ts": "1700000011.000100", "user": "U1", "text": "F9 later msg stale", "files": [{"id": "F9", "name": "later-msg-stale.txt"}]},
@@ -766,12 +776,16 @@ console.log(JSON.stringify({
         cli.merge_state(
             archive,
             {
+                "files": {"F5": {"id": "F5", "name": "f5-new-inline.txt"}},
                 "members": {"U1": {"id": "U1", "profile": {"fields": {}}}},
                 "messages": {
                     "C1": {
                         "1700000000.000100": {"ts": "1700000000.000100", "user": "U1", "text": "edited", "files": [{"id": "F1", "name": "renamed.txt"}]},
                         "1700000005.000100": {"ts": "1700000005.000100", "user": "U1", "text": "second ref with stale inline copy", "files": [{"id": "F1", "name": "notes.txt"}]},
+                        "1700000013.000100": {"ts": "1700000013.000100", "user": "U1", "text": "new msg with stale F1 copy", "files": [{"id": "F1", "name": "notes.txt"}]},
                         "1700000006.000100": {"ts": "1700000006.000100", "user": "U1", "text": "timestamped file mutated untimestamped", "files": [{"id": "F4", "name": "f4-v2-no-ts.txt"}]},
+                        "1700000014.000100": {"ts": "1700000014.000100", "user": "U1", "text": "stale timestamped F4@150", "files": [{"id": "F4", "name": "f4-stale-150.txt", "updated": 150}]},
+                        "1700000015.000100": {"ts": "1700000015.000100", "user": "U1", "text": "stale F5@150 after untimestamped repeat", "files": [{"id": "F5", "name": "f5-stale-150.txt", "updated": 150}]},
                         "1700000012.000100": {"ts": "1700000012.000100", "user": "U1", "text": "third F1 ref", "files": ["F1"]},
                     }
                 },
@@ -789,9 +803,13 @@ console.log(JSON.stringify({
         self.assertEqual(archive["messages"]["C1"]["1700000000.000100"]["files"][0]["size"], 42)
         self.assertEqual(archive["messages"]["C1"]["1700000005.000100"]["files"][0]["name"], "renamed.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000012.000100"]["files"][0]["name"], "renamed.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000013.000100"]["files"][0]["name"], "renamed.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000009.000100"]["files"][0]["name"], "orphan.pdf")
         self.assertEqual(archive["messages"]["C1"]["1700000009.500000"]["files"][0]["name"], "top-renamed.pdf")
+        self.assertEqual(archive["messages"]["C1"]["1700000009.750000"]["files"][0]["name"], "f5-new-inline.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000015.000100"]["files"][0]["name"], "f5-new-inline.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000006.000100"]["files"][0]["name"], "f4-v2-no-ts.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000014.000100"]["files"][0]["name"], "f4-v2-no-ts.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000010.000100"]["files"][0]["name"], "first-f9.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000011.000100"]["files"][0]["name"], "first-f9.txt")
 

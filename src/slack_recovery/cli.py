@@ -702,6 +702,123 @@ def norm_channel(c: dict) -> dict:
     }
 
 
+def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
+    """Update archive['files'] chronologically using recency watermarks and per-reference provenance."""
+    files_by_id: dict[str, dict] = archive.setdefault("files", {})
+    ref_seen: dict[str, object] = archive.setdefault("_file_refs", {})
+    max_fts_map: dict[str, int] = archive.setdefault("_file_max_fts", {})
+    val_fts_map: dict[str, int] = archive.setdefault("_file_val_fts", {})
+
+    top_cands: dict[tuple[str, str], tuple[int, object]] = {}
+    for fid, raw_f in (state.get("files") or {}).items():
+        if not isinstance(raw_f, dict):
+            continue
+        key = _s(raw_f.get("id")) or _s(fid)
+        if not key:
+            continue
+        files_by_id.setdefault(key, _merge_file_meta(None, {"id": key}))
+        raw_with_id = {"id": key, **raw_f}
+        fts = _file_recency_ts(raw_f)
+        for k in _FILE_KEYS:
+            v = raw_with_id.get(k)
+            valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
+            if valid:
+                prev_top = top_cands.get((key, k))
+                if prev_top is None or fts >= prev_top[0]:
+                    top_cands[(key, k)] = (fts, v)
+
+    inline_raw: list[tuple[float, str, str, dict]] = []
+    for cid, msgs in (state.get("messages") or {}).items():
+        if not isinstance(msgs, dict):
+            continue
+        for m in msgs.values():
+            if not isinstance(m, dict):
+                continue
+            mts_str = _s(m.get("ts")) or ""
+            try:
+                mts = float(mts_str or 0)
+            except (TypeError, ValueError):
+                mts = 0.0
+            for f in (m.get("files") or []):
+                if isinstance(f, dict) and _s(f.get("id")):
+                    inline_raw.append((mts, cid, mts_str, f))
+
+    inline_cands: dict[tuple[str, str], list[tuple[int, object, object]]] = {}
+    for _mts, cid, mts_str, f in sorted(inline_raw, key=lambda x: x[:3]):
+        fid = f["id"]
+        fts = _file_recency_ts(f)
+        files_by_id.setdefault(fid, _merge_file_meta(None, {"id": fid}))
+        for k in _FILE_KEYS:
+            v = f.get(k)
+            valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
+            if not valid:
+                continue
+            rkey = f"{cid}\t{mts_str}\t{fid}\t{k}"
+            prev_ref = ref_seen.get(rkey)
+            ref_seen[rkey] = v
+            inline_cands.setdefault((fid, k), []).append((fts, v, prev_ref))
+
+    for fid, k in set(top_cands) | set(inline_cands):
+        fkey = f"{fid}\t{k}"
+        cur_val = files_by_id[fid].get(k)
+        prior_max = max_fts_map.get(fkey, 0)
+        val_fts = val_fts_map.get(fkey, 0)
+
+        top_entry = top_cands.get((fid, k))
+        if top_entry is not None and top_entry[0] > 0 and top_entry[0] < prior_max:
+            top_entry = None
+        inl_entries = [e for e in inline_cands.get((fid, k), []) if not (e[0] > 0 and e[0] < prior_max)]
+
+        ts_vals = [prior_max]
+        if top_entry is not None and top_entry[0] > 0:
+            ts_vals.append(top_entry[0])
+        ts_vals.extend(e[0] for e in inl_entries if e[0] > 0)
+        snap_max = max(ts_vals)
+
+        if top_entry is not None and top_entry[0] > 0 and top_entry[0] < snap_max:
+            top_entry = None
+        inl_entries = [e for e in inl_entries if not (e[0] > 0 and e[0] < snap_max)]
+
+        has_corroborating_cur = cur_val is not None and any(
+            prev_ref is not None and v == prev_ref and v == cur_val for _fts, v, prev_ref in inl_entries
+        )
+
+        chosen: tuple[object, int] | None = None
+        if snap_max > 0:
+            if top_entry is not None and top_entry[0] == snap_max:
+                chosen = (top_entry[1], snap_max)
+            else:
+                ts_inl = [e for e in inl_entries if e[0] == snap_max]
+                if ts_inl:
+                    mutated_ts = [e for e in ts_inl if e[2] is not None and e[1] != e[2]]
+                    pick = mutated_ts[0] if mutated_ts else ts_inl[0]
+                    if snap_max > val_fts or (pick[2] is not None and pick[1] != pick[2]) or cur_val is None:
+                        chosen = (pick[1], snap_max)
+
+        if chosen is None and top_entry is not None and top_entry[0] == 0:
+            has_live_ts_cur = snap_max > 0 and any(e[0] == snap_max and e[1] == cur_val for e in inl_entries)
+            if not has_live_ts_cur:
+                chosen = (top_entry[1], val_fts if top_entry[1] == cur_val else 0)
+
+        if chosen is None:
+            mutated = [v for fts, v, prev_ref in inl_entries if fts == 0 and prev_ref is not None and v != prev_ref]
+            if mutated:
+                chosen = (mutated[0], val_fts if mutated[0] == cur_val else 0)
+
+        if chosen is None and not has_corroborating_cur:
+            first_seen = [v for fts, v, prev_ref in inl_entries if fts == 0 and prev_ref is None and v != cur_val]
+            if first_seen:
+                chosen = (first_seen[0], 0)
+
+        if chosen is not None:
+            files_by_id[fid][k] = chosen[0]
+            val_fts_map[fkey] = chosen[1]
+        if snap_max > prior_max:
+            max_fts_map[fkey] = snap_max
+
+    return files_by_id
+
+
 def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
     labels: dict[str, str] = {}
     for t in archive["teams"].values():
@@ -740,90 +857,8 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
     for cid, c in (state.get("channels") or {}).items():
         if isinstance(c, dict) and c.get("id"):
             archive["channels"][cid] = norm_channel(c)
-    files_by_id: dict[str, dict] = archive.setdefault("files", {})
+    files_by_id = _reconcile_files(archive, state)
     ref_seen: dict[str, object] = archive.setdefault("_file_refs", {})
-    file_fts: dict[str, int] = archive.setdefault("_file_fts", {})
-    top_supplied: set[tuple[str, str]] = set()
-    for fid, raw_f in (state.get("files") or {}).items():
-        if not isinstance(raw_f, dict):
-            continue
-        key = _s(raw_f.get("id")) or _s(fid)
-        if not key:
-            continue
-        raw_with_id = {"id": key, **raw_f}
-        top_ts = _file_recency_ts(raw_f)
-        cur = dict(files_by_id.get(key) or _merge_file_meta(None, {"id": key}))
-        for k in _FILE_KEYS:
-            v = raw_with_id.get(k)
-            valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
-            if not valid:
-                continue
-            fkey = f"{key}\t{k}"
-            cur_fts = file_fts.get(fkey, 0)
-            if top_ts > 0 and cur_fts > 0 and top_ts < cur_fts:
-                continue
-            cur[k] = v
-            file_fts[fkey] = top_ts
-            top_supplied.add((key, k))
-        files_by_id[key] = cur
-    inline_candidates: list[tuple[float, str, str, dict]] = []
-    for cid, msgs in (state.get("messages") or {}).items():
-        if not isinstance(msgs, dict):
-            continue
-        for m in msgs.values():
-            if not isinstance(m, dict):
-                continue
-            mts_str = _s(m.get("ts")) or ""
-            try:
-                mts = float(mts_str or 0)
-            except (TypeError, ValueError):
-                mts = 0.0
-            for f in (m.get("files") or []):
-                if isinstance(f, dict) and _s(f.get("id")):
-                    inline_candidates.append((mts, cid, mts_str, f))
-    ts_best: dict[tuple[str, str], tuple[int, object]] = {}
-    group_a: dict[tuple[str, str], list[object]] = {}
-    group_b: dict[tuple[str, str], list[object]] = {}
-    for _mts, cid, mts_str, f in sorted(inline_candidates, key=lambda x: x[:3]):
-        fid = f["id"]
-        fts = _file_recency_ts(f)
-        files_by_id.setdefault(fid, _merge_file_meta(None, {"id": fid}))
-        for k in _FILE_KEYS:
-            v = f.get(k)
-            valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
-            if not valid:
-                continue
-            rkey = f"{cid}\t{mts_str}\t{fid}\t{k}"
-            prev_ref = ref_seen.get(rkey)
-            ref_seen[rkey] = v
-            if (fid, k) in top_supplied:
-                continue
-            fkey = f"{fid}\t{k}"
-            cur_fts = file_fts.get(fkey, 0)
-            prior_val = files_by_id[fid].get(k)
-            if fts > 0 and cur_fts > 0 and fts < cur_fts:
-                continue
-            if fts > 0 and (fts > cur_fts or (fts == cur_fts and prev_ref is not None and v != prev_ref)):
-                prev_best = ts_best.get((fid, k))
-                if prev_best is None or fts > prev_best[0]:
-                    ts_best[(fid, k)] = (fts, v)
-            elif prev_ref is not None:
-                if v != prev_ref:
-                    group_a.setdefault((fid, k), []).append(v)
-            elif cur_fts == 0 and v != prior_val:
-                group_b.setdefault((fid, k), []).append(v)
-    for fid, k in set(ts_best) | set(group_a) | set(group_b):
-        fkey = f"{fid}\t{k}"
-        if (fid, k) in ts_best:
-            best_fts, best_v = ts_best[(fid, k)]
-            files_by_id[fid][k] = best_v
-            file_fts[fkey] = best_fts
-        elif (fid, k) in group_a:
-            files_by_id[fid][k] = group_a[(fid, k)][0]
-            file_fts[fkey] = 0
-        elif (fid, k) in group_b:
-            files_by_id[fid][k] = group_b[(fid, k)][0]
-            file_fts[fkey] = 0
     added = 0
     for cid, msgs in (state.get("messages") or {}).items():
         if not isinstance(msgs, dict):
@@ -914,7 +949,8 @@ def build_archive(roots: list[Path]) -> dict:
             del state
 
     archive.pop("_file_refs", None)
-    archive.pop("_file_fts", None)
+    archive.pop("_file_max_fts", None)
+    archive.pop("_file_val_fts", None)
     for cid in list(archive["messages"]):
         archive["messages"][cid] = sorted(archive["messages"][cid].values(), key=lambda m: float(m["ts"]))
         if not archive["messages"][cid]:
