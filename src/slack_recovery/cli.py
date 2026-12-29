@@ -143,26 +143,30 @@ def decode_blob(data: bytes):
     return _plain(d.read())
 
 
-def load_states(slack_dir: Path, seen_hashes: set[str] | None = None):
-    """Yield (blob_path, redux_state) for each unique decodable Redux snapshot in a Slack dir."""
+def load_states(slack_dir: Path, decoded_cache: dict[str, dict | None] | None = None):
+    """Yield (blob_path, sha256_hex, redux_state) for decodable Redux blobs in a Slack dir."""
+    cache = decoded_cache if decoded_cache is not None else {}
     for blob_dir in (slack_dir / "IndexedDB").glob("*slack.com*.indexeddb.blob"):
         for f in sorted(blob_dir.rglob("*")):
             if not f.is_file() or f.stat().st_size < 1024:
                 continue
             raw = f.read_bytes()
-            if seen_hashes is not None:
-                digest = hashlib.sha256(raw).hexdigest()
-                if digest in seen_hashes:
+            digest = hashlib.sha256(raw).hexdigest()
+            if digest in cache:
+                state = cache[digest]
+            else:
+                try:
+                    state = decode_blob(raw)
+                except Exception as e:  # noqa: BLE001 - non-Redux IndexedDB blobs are skipped
+                    print(f"  skip {f.name}: {e.__class__.__name__}", file=sys.stderr)
+                    cache[digest] = None
                     continue
-            try:
-                state = decode_blob(raw)
-            except Exception as e:  # noqa: BLE001 - non-Redux IndexedDB blobs are skipped
-                print(f"  skip {f.name}: {e.__class__.__name__}", file=sys.stderr)
-                continue
-            if isinstance(state, dict) and "messages" in state and "members" in state:
-                if seen_hashes is not None:
-                    seen_hashes.add(digest)
-                yield f, state
+                if not (isinstance(state, dict) and "messages" in state and "members" in state):
+                    cache[digest] = None
+                    continue
+                cache[digest] = state
+            if state is not None:
+                yield f, digest, state
 
 
 # ---------------------------------------------------------------- normalizing
@@ -314,16 +318,26 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
 def build_archive(roots: list[Path]) -> dict:
     archive = {"generated_at": dt.datetime.now().isoformat(timespec="seconds"), "sources": [], "teams": {}, "users": {}, "channels": {}, "messages": {}}
     loaded = []
-    seen_hashes: set[str] = set()
+    decoded_cache: dict[str, dict | None] = {}
+    seen_label_digest: set[tuple[str, str]] = set()
     for root in roots:
         dirs = find_slack_dirs(root)
         if not dirs:
             print(f"- no Slack data found under {root}", file=sys.stderr)
         for d in dirs:
-            for blob, state in load_states(d, seen_hashes):
-                loaded.append((snapshot_label(d, blob), str(d), state))
-    # oldest first so newer snapshots win for profiles/channels
-    for label, src, state in sorted(loaded, key=lambda x: x[0]):
+            for blob, digest, state in load_states(d, decoded_cache):
+                label = snapshot_label(d, blob)
+                if (label, digest) in seen_label_digest:
+                    continue
+                seen_label_digest.add((label, digest))
+                loaded.append((label, str(d), digest, state))
+    # Merge oldest first so newer snapshots win; skip only consecutive unchanged blobs
+    # so an A -> B -> A revert at a later timestamp still applies A as the latest state.
+    prev_digest: str | None = None
+    for label, src, digest, state in sorted(loaded, key=lambda x: x[0]):
+        if digest == prev_digest:
+            continue
+        prev_digest = digest
         merge_state(archive, state, label, src)
         print(f"+ {label}: {src}", file=sys.stderr)
     for cid in list(archive["messages"]):
@@ -345,6 +359,41 @@ def summarize(a: dict) -> str:
             f"{len(a['users'])} people ({emails} with email), {len(a['channels'])} channels known")
 
 
+def _ensure_private_dir(path: Path) -> None:
+    """Create missing directories without altering permissions on pre-existing ones."""
+    missing: list[Path] = []
+    cur = path.resolve()
+    while not cur.exists():
+        missing.append(cur)
+        parent = cur.parent
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(missing):
+        d.mkdir(mode=0o700, exist_ok=True)
+        try:
+            os.chmod(d, 0o700)
+        except OSError:
+            pass
+
+
+def _open_private_text(path: Path):
+    """Open path for writing with owner-only (0600) permissions, even on overwrite."""
+    _ensure_private_dir(path.parent)
+    flags = os.O_WRONLY | os.O_CREAT | os.O_TRUNC
+    fd = os.open(path, flags, 0o600)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+    return os.fdopen(fd, "w", encoding="utf-8", newline="")
+
+
+def _write_private_text(path: Path, content: str) -> None:
+    with _open_private_text(path) as fh:
+        fh.write(content)
+
+
 def _has_person_identity(u: dict) -> bool:
     return bool(u and not u.get("is_bot") and any(u.get(k) for k in ("real_name", "display_name", "name", "email", "phone")))
 
@@ -352,7 +401,7 @@ def _has_person_identity(u: dict) -> bool:
 def write_people_csv(archive: dict, out: Path) -> Path:
     rows = [u for u in archive["users"].values() if _has_person_identity(u)]
     rows.sort(key=lambda u: (u.get("real_name") or u.get("name") or "").lower())
-    with out.open("w", newline="", encoding="utf-8") as fh:
+    with _open_private_text(out) as fh:
         w = csv.writer(fh)
         w.writerow(["real_name", "display_name", "username", "title", "email", "phone", "tz", "deleted", "extra_fields"])
         for u in rows:
@@ -375,7 +424,7 @@ def write_people_csv(archive: dict, out: Path) -> Path:
 def render_html(archive: dict, out: Path) -> Path:
     tpl = (HERE / "viewer.html").read_text(encoding="utf-8")
     blob = json.dumps(archive, separators=(",", ":")).replace("</", "<\\/")
-    out.write_text(tpl.replace("/*__ARCHIVE__*/null", blob), encoding="utf-8")
+    _write_private_text(out, tpl.replace("/*__ARCHIVE__*/null", blob))
     return out
 
 
@@ -410,24 +459,22 @@ def main(argv=None):
         if not archive["sources"]:
             print("No decodable Slack caches found.", file=sys.stderr)
             return 1
-        out_dir = a.out_dir if a.cmd == "run" else a.output.parent
-        out_dir.mkdir(parents=True, exist_ok=True)
-        try:
-            os.chmod(out_dir, 0o700)
-        except OSError:
-            pass
-        jpath = out_dir / "slack-archive.json" if a.cmd == "run" else a.output
-        jpath.write_text(json.dumps(archive), encoding="utf-8")
+        if a.cmd == "run":
+            _ensure_private_dir(a.out_dir)
+            jpath = a.out_dir / "slack-archive.json"
+        else:
+            jpath = a.output
+        _write_private_text(jpath, json.dumps(archive))
         print(summarize(archive))
         print(f"archive: {jpath}")
         if a.cmd == "extract":
             return 0
-        csv_path = write_people_csv(archive, out_dir / "people.csv")
-        html = render_html(archive, out_dir / "slack-snapshot.html")
+        csv_path = write_people_csv(archive, a.out_dir / "people.csv")
+        html = render_html(archive, a.out_dir / "slack-snapshot.html")
         print(f"people:  {csv_path}")
         print(f"viewer:  {html}")
         if not a.no_open:
-            webbrowser.open(html.as_uri())
+            webbrowser.open(html.resolve().as_uri())
         return 0
 
     if a.cmd == "view":
@@ -435,7 +482,7 @@ def main(argv=None):
         html = render_html(archive, a.output or a.archive.with_name("slack-snapshot.html"))
         print(f"viewer: {html}")
         if not a.no_open:
-            webbrowser.open(html.as_uri())
+            webbrowser.open(html.resolve().as_uri())
         return 0
 
 

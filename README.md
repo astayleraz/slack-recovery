@@ -5,7 +5,7 @@ Recover cached Slack messages, channels, DMs, and member contact directories fro
 Everything runs **100% locally**:
 - **No Slack login or workspace access required** (works even after an account is deactivated or a machine is wiped and restored from backup).
 - **Zero network requests** — the generated `slack-snapshot.html` embeds your archive directly and enforces `Content-Security-Policy: default-src 'none'`.
-- **Owner-only output** — output directories are created with `0700` permissions.
+- **Owner-only output** — newly created output directories use `0700` (pre-existing directories keep their permissions) and all generated files (`slack-archive.json`, `people.csv`, `slack-snapshot.html`) are written with `0600` permissions.
 
 ---
 
@@ -82,7 +82,7 @@ Grant **Full Disk Access** to your terminal or IDE under **System Settings → P
 
 ## Output Files
 
-`slack-recovery run` writes three files into `--out-dir` (default `~/SlackSnapshot`, mode `0700`):
+`slack-recovery run` writes three `0600` (owner-only) files into `--out-dir` (default `~/SlackSnapshot`, created with mode `0700` if new):
 
 | File | Description |
 |------|-------------|

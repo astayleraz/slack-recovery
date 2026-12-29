@@ -127,7 +127,7 @@ for (const [cid, msgs] of Object.entries(M)) {
   const parents = new Set(msgs.filter(m => !m.thread_ts || m.thread_ts === m.ts).map(m => m.ts));
   for (const m of msgs) if (m.thread_ts && m.thread_ts !== m.ts && parents.has(m.thread_ts)) (t[m.thread_ts] ||= []).push(m);
 }
-const convs = Object.keys(M).map(cid => ({cid, c: C[cid] || {id: cid, name: cid, kind: "channel"}, n: M[cid].length, last: Math.max(...M[cid].map(m => +m.ts))}))
+const convs = Object.keys(M).map(cid => ({cid, c: C[cid] || {id: cid, name: cid, kind: "channel"}, n: M[cid].length, last: M[cid].reduce((mx, m) => (+m.ts > mx ? +m.ts : mx), -Infinity)}))
   .sort((a, b) => b.last - a.last);
 
 let mode = "conv", current = null;

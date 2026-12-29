@@ -2,10 +2,14 @@
 """Unit tests for slack_recovery."""
 from __future__ import annotations
 
+import contextlib
 import csv
 import json
+import os
+import stat
 import sys
 import tempfile
+import types
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -14,6 +18,149 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO_ROOT / "src"))
 
 from slack_recovery import cli  # noqa: E402
+
+
+def _v8_str(s: str) -> bytes:
+    b = s.encode("latin1")
+    return b'"' + bytes([len(b)]) + b
+
+
+def _build_snappy_blink_v8_blob(email: str = "alice@example.com", text: str = "hi") -> bytes:
+    """Build a >=1024-byte Snappy-wrapped Blink+V8 wire-format Redux persistence blob."""
+    v8_payload = (
+        b"\xff\x14"
+        + b"o"
+        + _v8_str("messages")
+        + b"o"
+        + _v8_str("C1")
+        + b"o"
+        + _v8_str("1700000000.000100")
+        + b"o"
+        + _v8_str("ts")
+        + _v8_str("1700000000.000100")
+        + _v8_str("user")
+        + _v8_str("U1")
+        + _v8_str("text")
+        + _v8_str(text)
+        + b"{\x03{\x01{\x01"
+        + _v8_str("members")
+        + b"o"
+        + _v8_str("U1")
+        + b"o"
+        + _v8_str("id")
+        + _v8_str("U1")
+        + _v8_str("name")
+        + _v8_str("alice")
+        + _v8_str("profile")
+        + b"o"
+        + _v8_str("email")
+        + _v8_str(email)
+        + _v8_str("real_name")
+        + _v8_str("Alice")
+        + b"{\x02{\x03{\x01{\x02"
+    )
+    blink_uncompressed = b"\xff\x15\xfe" + (b"\x00" * 12) + v8_payload + (bytes(range(256)) * 5)
+    n = len(blink_uncompressed)
+    varint_n = bytes([(n & 0x7F) | 0x80, n >> 7])
+    snappy_stream = varint_n + bytes([61 << 2]) + (n - 1).to_bytes(2, "little") + blink_uncompressed
+    return b"\xff\x11\x02" + snappy_stream
+
+
+@contextlib.contextmanager
+def _ensure_decoder_modules():
+    """Use real ccl_chromium_reader when installed; otherwise provide a minimal wire-compatible reader."""
+    try:
+        import ccl_chromium_reader.serialization_formats.ccl_blink_value_deserializer  # noqa: F401
+        import ccl_simplesnappy  # noqa: F401
+
+        yield
+        return
+    except ImportError:
+        pass
+
+    snappy_mod = types.ModuleType("ccl_simplesnappy")
+
+    def _decompress(buf):
+        raw = buf.read()
+        i = 0
+        shift = 0
+        expected = 0
+        while True:
+            b = raw[i]
+            i += 1
+            expected |= (b & 0x7F) << shift
+            if not (b & 0x80):
+                break
+            shift += 7
+        tag = raw[i]
+        i += 1
+        assert tag == (61 << 2), f"unexpected snappy tag {tag}"
+        lit_len = int.from_bytes(raw[i : i + 2], "little") + 1
+        i += 2
+        out = raw[i : i + lit_len]
+        assert len(out) == expected
+        return out
+
+    snappy_mod.decompress = _decompress  # type: ignore[attr-defined]
+
+    v8_mod = types.ModuleType("ccl_chromium_reader.serialization_formats.ccl_v8_value_deserializer")
+
+    class _MiniV8Deserializer:
+        def __init__(self, stream, host_object_delegate=None):
+            self.buf = stream.read()
+            self.pos = 0
+            assert self.buf[:2] == b"\xff\x14", f"expected V8 header, got {self.buf[:4]!r}"
+            self.pos = 2
+
+        def _read_val(self):
+            tag = self.buf[self.pos : self.pos + 1]
+            self.pos += 1
+            if tag == b'"':
+                ln = self.buf[self.pos]
+                self.pos += 1
+                s = self.buf[self.pos : self.pos + ln].decode("latin1")
+                self.pos += ln
+                return s
+            if tag == b"o":
+                obj = {}
+                while self.buf[self.pos : self.pos + 1] != b"{":
+                    k = self._read_val()
+                    obj[k] = self._read_val()
+                self.pos += 1
+                cnt = self.buf[self.pos]
+                self.pos += 1
+                assert cnt == len(obj)
+                return obj
+            raise ValueError(f"unsupported mini-v8 tag {tag!r}")
+
+        def read(self):
+            return self._read_val()
+
+    v8_mod.Deserializer = _MiniV8Deserializer  # type: ignore[attr-defined]
+
+    blink_mod = types.ModuleType("ccl_chromium_reader.serialization_formats.ccl_blink_value_deserializer")
+
+    class _MiniBlink:
+        def read(self, *args, **kwargs):
+            return None
+
+    blink_mod.BlinkV8Deserializer = _MiniBlink  # type: ignore[attr-defined]
+
+    pkg_root = types.ModuleType("ccl_chromium_reader")
+    pkg_sf = types.ModuleType("ccl_chromium_reader.serialization_formats")
+    pkg_sf.ccl_blink_value_deserializer = blink_mod  # type: ignore[attr-defined]
+    pkg_sf.ccl_v8_value_deserializer = v8_mod  # type: ignore[attr-defined]
+    pkg_root.serialization_formats = pkg_sf  # type: ignore[attr-defined]
+
+    injected = {
+        "ccl_simplesnappy": snappy_mod,
+        "ccl_chromium_reader": pkg_root,
+        "ccl_chromium_reader.serialization_formats": pkg_sf,
+        "ccl_chromium_reader.serialization_formats.ccl_blink_value_deserializer": blink_mod,
+        "ccl_chromium_reader.serialization_formats.ccl_v8_value_deserializer": v8_mod,
+    }
+    with mock.patch.dict(sys.modules, injected):
+        yield
 
 
 def _sample_state(
@@ -132,10 +279,10 @@ class SlackRecoveryTests(unittest.TestCase):
             self.assertNotIn("/*__ARCHIVE__*/null", html)
             self.assertNotIn('</script>" ,', html)
             self.assertIn("<\\/script>", html)
+            self.assertNotIn("Math.max(...M[cid]", html)
 
             with csv_path.open(encoding="utf-8") as fh:
                 rows = list(csv.DictReader(fh))
-            # Both bot and empty-identity stub user are excluded
             self.assertEqual(len(rows), 1)
             self.assertEqual(rows[0]["email"], "new@example.com")
             self.assertIn("GitHub: https://github.com/alice", rows[0]["extra_fields"])
@@ -166,12 +313,12 @@ class SlackRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(msg)
         self.assertIn("<mailto:a@b.co|a@b.co>", msg["text"])
 
-    def test_find_slack_dirs_and_sha256_dedup(self):
-        with tempfile.TemporaryDirectory() as tmp:
+    def test_serialized_blob_extraction_permissions_and_relative_uris(self):
+        with _ensure_decoder_modules(), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            blob_dir_1 = (
+            blob_dir = (
                 root
-                / "snap1"
+                / "2026-12-15-080000.backup"
                 / "Users"
                 / "alice"
                 / "Library"
@@ -181,56 +328,78 @@ class SlackRecoveryTests(unittest.TestCase):
                 / "https_app.slack.com_0.indexeddb.blob"
                 / "2"
             )
-            blob_dir_2 = (
-                root
-                / "snap2"
-                / "Users"
-                / "alice"
-                / "Library"
-                / "Containers"
-                / "com.tinyspeck.slackmacgap"
-                / "Data"
-                / "Library"
-                / "Application Support"
-                / "Slack"
-                / "IndexedDB"
-                / "https_app.slack.com_0.indexeddb.blob"
-                / "2"
+            blob_dir.mkdir(parents=True)
+            (blob_dir / "22f8").write_bytes(_build_snappy_blink_v8_blob("alice@example.com", "recovered"))
+
+            work_dir = root / "shared"
+            work_dir.mkdir()
+            os.chmod(work_dir, 0o755)
+            prev_cwd = Path.cwd()
+            try:
+                os.chdir(work_dir)
+                rc = cli.main(["extract", str(root), "-o", "archive.json"])
+                self.assertEqual(rc, 0)
+                self.assertEqual(stat.S_IMODE(work_dir.stat().st_mode), 0o755)
+                self.assertEqual(stat.S_IMODE((work_dir / "archive.json").stat().st_mode), 0o600)
+
+                rel_html = Path("slack-snapshot.html")
+                rel_html.write_text("old", encoding="utf-8")
+                os.chmod(rel_html, 0o644)
+                with mock.patch.object(cli.webbrowser, "open") as mock_open:
+                    rc_view = cli.main(["view", "archive.json", "-o", str(rel_html)])
+                self.assertEqual(rc_view, 0)
+                self.assertEqual(stat.S_IMODE(rel_html.stat().st_mode), 0o600)
+                mock_open.assert_called_once()
+                self.assertTrue(mock_open.call_args[0][0].startswith("file:///"))
+
+                with mock.patch.object(cli.webbrowser, "open") as mock_open_run:
+                    rc_run = cli.main(["run", str(root), "--out-dir", "new-out"])
+                self.assertEqual(rc_run, 0)
+                mock_open_run.assert_called_once()
+                new_out = work_dir / "new-out"
+                self.assertEqual(stat.S_IMODE(new_out.stat().st_mode), 0o700)
+                for fn in ("slack-archive.json", "people.csv", "slack-snapshot.html"):
+                    self.assertEqual(stat.S_IMODE((new_out / fn).stat().st_mode), 0o600)
+            finally:
+                os.chdir(prev_cwd)
+
+    def test_chronological_revert_and_consecutive_dedup(self):
+        with _ensure_decoder_modules(), tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            blob_a = _build_snappy_blink_v8_blob("reverted@example.com", "msg-a")
+            blob_b = _build_snappy_blink_v8_blob("middle@example.com", "msg-b")
+
+            def make_snap(name: str, payload: bytes):
+                d = (
+                    root
+                    / name
+                    / "Users"
+                    / "alice"
+                    / "Library"
+                    / "Application Support"
+                    / "Slack"
+                    / "IndexedDB"
+                    / "https_app.slack.com_0.indexeddb.blob"
+                    / "2"
+                )
+                d.mkdir(parents=True)
+                (d / "blob").write_bytes(payload)
+
+            make_snap("2026-12-01-000000.backup", blob_a)
+            make_snap("2026-12-02-000000.backup", blob_a)
+            make_snap("2026-12-08-000000.backup", blob_b)
+            make_snap("2026-12-15-000000.backup", blob_a)
+
+            archive = cli.build_archive([root])
+            self.assertEqual(
+                [s["snapshot"] for s in archive["sources"]],
+                [
+                    "2026-12-01-000000",
+                    "2026-12-08-000000",
+                    "2026-12-15-000000",
+                ],
             )
-            blob_dir_1.mkdir(parents=True)
-            blob_dir_2.mkdir(parents=True)
-            identical_payload = b"x" * 2048
-            (blob_dir_1 / "blob1").write_bytes(identical_payload)
-            (blob_dir_2 / "blob2").write_bytes(identical_payload)
-
-            found = cli.find_slack_dirs(root)
-            self.assertEqual(len(found), 2)
-
-            with mock.patch.object(cli, "decode_blob", return_value=_sample_state()):
-                archive = cli.build_archive([root])
-            # Identical SHA-256 blobs across two paths are deduplicated to 1 source
-            self.assertEqual(len(archive["sources"]), 1)
-
-    def test_cli_view_command(self):
-        archive = {
-            "generated_at": "2026-12-28T00:00:00",
-            "sources": [{"snapshot": "2026-12-15-000000", "path": "/snap", "new_messages": 1}],
-            "teams": {},
-            "users": {},
-            "channels": {},
-            "messages": {},
-        }
-        cli.merge_state(archive, _sample_state(), "2026-12-15-000000", "/snap")
-        archive["messages"]["C1"] = list(archive["messages"]["C1"].values())
-
-        with tempfile.TemporaryDirectory() as tmp:
-            tmp_path = Path(tmp)
-            archive_json = tmp_path / "slack-archive.json"
-            viewer_html = tmp_path / "out.html"
-            archive_json.write_text(json.dumps(archive), encoding="utf-8")
-            rc = cli.main(["view", str(archive_json), "-o", str(viewer_html), "--no-open"])
-            self.assertEqual(rc, 0)
-            self.assertTrue(viewer_html.is_file())
+            self.assertEqual(archive["users"]["U1"]["email"], "reverted@example.com")
 
 
 if __name__ == "__main__":
