@@ -1,0 +1,103 @@
+# slack-recovery
+
+Recover cached Slack messages, channels, DMs, and member contact directories from a local drive, old disk, or macOS Time Machine backup — and browse them in a self-contained offline HTML app.
+
+Everything runs **100% locally**:
+- **No Slack login or workspace access required** (works even after an account is deactivated or a machine is wiped and restored from backup).
+- **Zero network requests** — the generated `slack-snapshot.html` embeds your archive directly and enforces `Content-Security-Policy: default-src 'none'`.
+- **Owner-only output** — output directories are created with `0700` permissions.
+
+---
+
+## Quick Start
+
+### Run directly with [`uv`](https://docs.astral.sh/uv/) (no clone required)
+
+```bash
+# Scan a Time Machine backup or drive to see what Slack caches exist
+uvx --from git+https://github.com/astayleraz/slack-recovery \
+  slack-recovery scan "/Volumes/Backups of MyMac"
+
+# Extract, merge every snapshot found, export people.csv + offline viewer, and open it
+uvx --from git+https://github.com/astayleraz/slack-recovery \
+  slack-recovery run "/Volumes/Backups of MyMac" --out-dir ~/SlackSnapshot
+```
+
+### Or run from a local clone
+
+```bash
+git clone https://github.com/astayleraz/slack-recovery.git
+cd slack-recovery
+
+uv run slack-recovery scan "/Volumes/Backups of MyMac"
+uv run slack-recovery run "/Volumes/Backups of MyMac" --out-dir ~/SlackSnapshot
+```
+
+You can also split extraction and rendering into separate steps:
+
+```bash
+uv run slack-recovery extract "/Volumes/Backups of MyMac" -o archive.json
+uv run slack-recovery view archive.json -o slack-snapshot.html
+```
+
+---
+
+## What It Recovers (and What It Can't)
+
+The Slack desktop app (Electron/Chromium) persists its Redux store (`reduxPersistence`) into an IndexedDB blob (`https_app.slack.com_0.indexeddb.blob`) using Chromium Blink + V8 structured-clone serialization (often wrapped in a Snappy-compressed `ff 11 02` envelope).
+
+Even when Chromium's LevelDB index points to an older garbage-collected blob ID, the live Redux blob file commonly remains intact inside `*.indexeddb.blob/`. `slack-recovery` scans and decodes those blobs directly, deduplicating identical snapshots by SHA-256 and merging multiple backups in chronological order:
+
+### Typically recoverable
+- **People / Contact Directory**: full names, display names, job titles, email addresses, phone numbers (when listed in profiles), pronouns, time zones, and custom workspace profile fields (e.g. GitHub handle, department, team, location).
+- **Recently viewed conversations**: public channels, private channels, 1:1 DMs, and group DMs that were loaded in the desktop client, including cached thread replies, attachments, and shared file metadata.
+- **Multi-snapshot history**: when pointed at a Time Machine backup with multiple snapshots, messages across all snapshots are unioned by `(channel_id, ts)` while keeping the newest profile metadata.
+
+### Limitations
+- **Not a full server export**: Slack Desktop only caches conversations and thread replies that the client loaded recently. Unopened channels, collapsed threads whose replies were never fetched, and older scrollback not in local cache won't be on disk.
+- **Downloaded file binaries & Canvases**: file metadata (names, types, sizes, permalinks) is recovered, while raw file binaries live on Slack's servers unless downloaded separately. Slack Canvas IndexedDB stores (`canvas-*`) are AES-encrypted at rest and are skipped.
+
+---
+
+## Supported Input Paths
+
+Pass one or more paths of any of the following kinds:
+
+- **macOS Time Machine volume**: `/Volumes/Backups of ...` (automatically discovers APFS snapshots mounted under `/Volumes/.timemachine/.../*.backup` as well as legacy HFS+ `Backups.backupdb`)
+- **Mounted external drive or cloned OS volume**: `/Volumes/OldMacintoshHD`, `D:\`, `/mnt/old-disk`
+- **User home directory**: `~`, `/Users/alice`, `C:\Users\alice`, `/home/alice`
+- **Slack data directory directly**:
+  - macOS (direct download): `~/Library/Application Support/Slack`
+  - macOS (App Store): `~/Library/Containers/com.tinyspeck.slackmacgap/Data/Library/Application Support/Slack`
+  - Windows: `%APPDATA%\Slack`
+  - Linux: `~/.config/Slack`
+
+### macOS Full Disk Access Tip
+
+macOS blocks terminal apps from reading Time Machine snapshots (`/Volumes/.timemachine` / `/Volumes/Backups of ...`) and `~/Library/Containers/...` by default (`Operation not permitted`).
+
+Grant **Full Disk Access** to your terminal or IDE under **System Settings → Privacy & Security → Full Disk Access**, restart the terminal, and re-run `slack-recovery`.
+
+---
+
+## Output Files
+
+`slack-recovery run` writes three files into `--out-dir` (default `~/SlackSnapshot`, mode `0700`):
+
+| File | Description |
+|------|-------------|
+| `slack-snapshot.html` | Self-contained single-file offline web app (dark/light mode, Channels / Direct Messages / Group Messages sidebar, thread reply expansion, full-text message search with jump-to-context, and a searchable **People** directory with one-click email copy and "Open DM"). |
+| `people.csv` | Spreadsheet-ready contact list of non-bot workspace members (name, handle, title, email, phone, time zone, custom profile fields). |
+| `slack-archive.json` | Normalized JSON archive of teams, users, channels, and messages. |
+
+---
+
+## Development & Tests
+
+```bash
+python3 -m unittest discover -s tests -v
+```
+
+## License
+
+[MIT](LICENSE)
