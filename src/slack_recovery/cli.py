@@ -553,6 +553,14 @@ def blocks_text(blocks) -> str:
 _FILE_KEYS = ("id", "name", "title", "pretty_type", "permalink", "size")
 
 
+def _file_recency_ts(raw_f: dict) -> int:
+    for tk in ("updated", "timestamp"):
+        tv = raw_f.get(tk)
+        if isinstance(tv, int) and not isinstance(tv, bool) and tv > 0:
+            return tv
+    return 0
+
+
 def _merge_file_meta(prev_f: dict | None, raw_f: dict) -> dict:
     out = dict(prev_f) if prev_f else {k: None for k in _FILE_KEYS}
     for k in _FILE_KEYS:
@@ -737,28 +745,27 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
     file_fts: dict[str, int] = archive.setdefault("_file_fts", {})
     top_supplied: set[tuple[str, str]] = set()
     for fid, raw_f in (state.get("files") or {}).items():
-        if isinstance(raw_f, dict):
-            key = _s(raw_f.get("id")) or _s(fid)
-            if key:
-                raw_with_id = {"id": key, **raw_f}
-                files_by_id[key] = _merge_file_meta(files_by_id.get(key), raw_with_id)
-                top_ts = (
-                    raw_f["updated"]
-                    if isinstance(raw_f.get("updated"), int) and not isinstance(raw_f.get("updated"), bool)
-                    else (
-                        raw_f["timestamp"]
-                        if isinstance(raw_f.get("timestamp"), int) and not isinstance(raw_f.get("timestamp"), bool)
-                        else 0
-                    )
-                )
-                for k in _FILE_KEYS:
-                    v = raw_with_id.get(k)
-                    valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
-                    if valid:
-                        top_supplied.add((key, k))
-                        fkey = f"{key}\t{k}"
-                        if top_ts > file_fts.get(fkey, 0):
-                            file_fts[fkey] = top_ts
+        if not isinstance(raw_f, dict):
+            continue
+        key = _s(raw_f.get("id")) or _s(fid)
+        if not key:
+            continue
+        raw_with_id = {"id": key, **raw_f}
+        top_ts = _file_recency_ts(raw_f)
+        cur = dict(files_by_id.get(key) or _merge_file_meta(None, {"id": key}))
+        for k in _FILE_KEYS:
+            v = raw_with_id.get(k)
+            valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
+            if not valid:
+                continue
+            fkey = f"{key}\t{k}"
+            cur_fts = file_fts.get(fkey, 0)
+            if top_ts > 0 and cur_fts > 0 and top_ts < cur_fts:
+                continue
+            cur[k] = v
+            file_fts[fkey] = top_ts
+            top_supplied.add((key, k))
+        files_by_id[key] = cur
     inline_candidates: list[tuple[float, str, str, dict]] = []
     for cid, msgs in (state.get("messages") or {}).items():
         if not isinstance(msgs, dict):
@@ -774,15 +781,13 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
             for f in (m.get("files") or []):
                 if isinstance(f, dict) and _s(f.get("id")):
                     inline_candidates.append((mts, cid, mts_str, f))
-    tier2_changed: set[tuple[str, str]] = set()
+    ts_best: dict[tuple[str, str], tuple[int, object]] = {}
+    group_a: dict[tuple[str, str], list[object]] = {}
+    group_b: dict[tuple[str, str], list[object]] = {}
     for _mts, cid, mts_str, f in sorted(inline_candidates, key=lambda x: x[:3]):
         fid = f["id"]
-        fts = (
-            f["updated"]
-            if isinstance(f.get("updated"), int) and not isinstance(f.get("updated"), bool)
-            else (f["timestamp"] if isinstance(f.get("timestamp"), int) and not isinstance(f.get("timestamp"), bool) else 0)
-        )
-        cur = dict(files_by_id.get(fid) or _merge_file_meta(None, {"id": fid}))
+        fts = _file_recency_ts(f)
+        files_by_id.setdefault(fid, _merge_file_meta(None, {"id": fid}))
         for k in _FILE_KEYS:
             v = f.get(k)
             valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
@@ -795,17 +800,30 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
                 continue
             fkey = f"{fid}\t{k}"
             cur_fts = file_fts.get(fkey, 0)
-            if fts > 0 and fts > cur_fts:
-                cur[k] = v
-                file_fts[fkey] = fts
-            elif prev_ref is not None and v != prev_ref and fts >= cur_fts:
-                cur[k] = v
-                tier2_changed.add((fid, k))
-            elif cur.get(k) is None and (fid, k) not in tier2_changed:
-                cur[k] = v
-                if fts > cur_fts:
-                    file_fts[fkey] = fts
-        files_by_id[fid] = cur
+            prior_val = files_by_id[fid].get(k)
+            if fts > 0 and cur_fts > 0 and fts < cur_fts:
+                continue
+            if fts > 0 and (fts > cur_fts or (fts == cur_fts and prev_ref is not None and v != prev_ref)):
+                prev_best = ts_best.get((fid, k))
+                if prev_best is None or fts > prev_best[0]:
+                    ts_best[(fid, k)] = (fts, v)
+            elif prev_ref is not None:
+                if v != prev_ref:
+                    group_a.setdefault((fid, k), []).append(v)
+            elif cur_fts == 0 and v != prior_val:
+                group_b.setdefault((fid, k), []).append(v)
+    for fid, k in set(ts_best) | set(group_a) | set(group_b):
+        fkey = f"{fid}\t{k}"
+        if (fid, k) in ts_best:
+            best_fts, best_v = ts_best[(fid, k)]
+            files_by_id[fid][k] = best_v
+            file_fts[fkey] = best_fts
+        elif (fid, k) in group_a:
+            files_by_id[fid][k] = group_a[(fid, k)][0]
+            file_fts[fkey] = 0
+        elif (fid, k) in group_b:
+            files_by_id[fid][k] = group_b[(fid, k)][0]
+            file_fts[fkey] = 0
     added = 0
     for cid, msgs in (state.get("messages") or {}).items():
         if not isinstance(msgs, dict):
