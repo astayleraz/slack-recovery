@@ -98,10 +98,12 @@ function mrkdwn(t, hlq) {
   while ((m = tokRe.exec(t))) {
     parts.push(inline(t.slice(last, m.index)));
     const [target, label] = m[1].split("|");
+    const rawUrl = target.replace(/&amp;/g, "&");
     if (target[0] === "@") parts.push(`<span class="mention" data-user="${esc(target.slice(1))}">@${esc(label || uname(target.slice(1)))}</span>`);
     else if (target[0] === "#") parts.push(`<span class="mention" data-chan="${esc(target.slice(1))}">#${esc(label || (C[target.slice(1)] || {}).name || target.slice(1))}</span>`);
     else if (target[0] === "!") parts.push(`<span class="mention">@${esc((label || target.slice(1)).replace(/^subteam\^\w+/, "group"))}</span>`);
-    else parts.push(`<a href="${esc(target.replace(/&amp;/g, "&"))}" target="_blank" rel="noopener noreferrer">${label ? label : esc(target)}</a>`);
+    else if (/^(https?:\/\/|mailto:|tel:)/i.test(rawUrl)) parts.push(`<a href="${esc(rawUrl)}" target="_blank" rel="noopener noreferrer">${label ? inline(label) : esc(rawUrl)}</a>`);
+    else parts.push(esc(m[0]));
     last = tokRe.lastIndex;
   }
   parts.push(inline(t.slice(last)));
@@ -130,7 +132,7 @@ for (const [cid, msgs] of Object.entries(M)) {
 const convs = Object.keys(M).map(cid => ({cid, c: C[cid] || {id: cid, name: cid, kind: "channel"}, n: M[cid].length, last: M[cid].reduce((mx, m) => (+m.ts > mx ? +m.ts : mx), -Infinity)}))
   .sort((a, b) => b.last - a.last);
 
-let mode = "conv", current = null;
+let mode = "conv", current = null, searching = false;
 function renderNav() {
   const q = $("#q").value.trim().toLowerCase();
   if (mode === "people") { $("#nav").innerHTML = ""; renderPeople(q); return; }
@@ -139,17 +141,17 @@ function renderNav() {
     const items = convs.filter(f); if (!items.length) return "";
     return `<h3>${label}</h3>` + items.map(x => `<a data-cid="${esc(x.cid)}" class="${x.cid === current ? "on" : ""}" title="${esc(chanTitle(x.c))}"><span>${x.c.kind === "private" ? "🔒 " : ""}${esc(chanTitle(x.c))}</span><span class="n">${x.n}</span></a>`).join("");
   }).join("");
-  if (q) renderSearch(q);
+  if (q) { searching = true; renderSearch(q); }
+  else if (searching) { searching = false; if (current) renderConvBody(current); else { $("#hdr").innerHTML = ""; $("#body").innerHTML = `<div class="empty">Pick a conversation, or search.</div>`; } }
 }
 
-function openConv(cid, focusTs) {
-  current = cid; mode = "conv"; $("#q").value = ""; renderNav();
+function renderConvBody(cid, focusTs) {
   const c = C[cid] || {name: cid}; const msgs = M[cid] || [];
   $("#hdr").innerHTML = `<h2>${esc(chanTitle(c))}</h2><div class="topic">${esc(c.topic || c.purpose || "")} <span class="meta">· ${msgs.length} cached message(s) · ${msgs.length ? fmtDate(msgs[0].ts) + " – " + fmtDate(msgs[msgs.length - 1].ts) : ""}</span></div>`;
   let html = "", lastDay = "";
   const top = msgs.filter(m => !(m.thread_ts && m.thread_ts !== m.ts && threads[cid][m.thread_ts]));
   for (const m of top) {
-    const d = fmtDay(m.ts); if (d !== lastDay) { html += `<div class="day">${d}</div>`; lastDay = d; }
+    const d = fmtDay(m.ts); if (d !== lastDay) { html += `<div class="day">${esc(d)}</div>`; lastDay = d; }
     html += msgHTML(m, cid, null, false);
   }
   $("#body").innerHTML = html || `<div class="empty">No cached messages.</div>`;
@@ -159,6 +161,11 @@ function openConv(cid, focusTs) {
     const el = document.getElementById(`m-${cid}-${focusTs.replace(".", "_")}`);
     if (el) { el.classList.add("hl"); el.scrollIntoView({block: "center"}); }
   } else $("#body").scrollTop = $("#body").scrollHeight;
+}
+
+function openConv(cid, focusTs) {
+  current = cid; mode = "conv"; searching = false; $("#q").value = ""; renderNav();
+  renderConvBody(cid, focusTs);
 }
 
 function toggleThread(cid, ts, forceOpen) {
@@ -195,14 +202,25 @@ function renderPeople(q) {
 
 function showUser(id) {
   const u = U[id]; if (!u) return;
-  const rows = [["Display name", u.display_name], ["Username", u.name && "@" + u.name], ["Title", u.title], ["Email", u.email && `<a href="mailto:${esc(u.email)}">${esc(u.email)}</a>`], ["Phone", u.phone && `<a href="tel:${esc(u.phone)}">${esc(u.phone)}</a>`], ["Skype", u.skype], ["Pronouns", u.pronouns], ["Time zone", u.tz]]
-    .concat((u.fields || []).map(f => [f.label, /^https?:/.test(f.value) ? `<a href="${esc(f.value)}" target="_blank" rel="noopener noreferrer">${esc(f.alt || f.value)}</a>` : esc(f.value)]))
-    .filter(r => r[1]);
-  const isLink = v => typeof v === "string" && v.startsWith("<a ");
+  const rows = [
+    ["Display name", u.display_name && esc(u.display_name)],
+    ["Username", u.name && esc("@" + u.name)],
+    ["Title", u.title && esc(u.title)],
+    ["Email", u.email && `<a href="mailto:${esc(u.email)}">${esc(u.email)}</a>`],
+    ["Phone", u.phone && `<a href="tel:${esc(u.phone)}">${esc(u.phone)}</a>`],
+    ["Skype", u.skype && esc(u.skype)],
+    ["Pronouns", u.pronouns && esc(u.pronouns)],
+    ["Time zone", u.tz && esc(u.tz)],
+  ].concat((u.fields || []).map(f => [
+    f.label,
+    /^https?:\/\//i.test(f.value || "")
+      ? `<a href="${esc(f.value)}" target="_blank" rel="noopener noreferrer">${esc(f.alt || f.value)}</a>`
+      : esc(f.value || ""),
+  ])).filter(r => r[1]);
   const dm = convs.find(x => x.c.kind === "dm" && x.c.dm_user === id);
   const nmsg = Object.values(M).reduce((a, ms) => a + ms.filter(m => m.user === id).length, 0);
   $("#dlgIn").innerHTML = `<div style="display:flex;gap:12px;align-items:center;margin-bottom:12px">${av(u.id, u.real_name || u.name)}<div><h3 style="margin:0">${esc(u.real_name || u.name)}</h3><div class="meta">${u.deleted ? "Deactivated · " : ""}${nmsg} cached message(s)</div></div></div>
-    <table>${rows.map(([k, v]) => `<tr><td>${esc(k)}</td><td>${isLink(v) || k === "Email" || k === "Phone" || (u.fields || []).some(f => f.label === k) ? v : esc(v)}</td></tr>`).join("")}</table>
+    <table>${rows.map(([k, html]) => `<tr><td>${esc(k)}</td><td>${html}</td></tr>`).join("")}</table>
     <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">${u.email ? `<button class="btn" id="cp">Copy email</button>` : ""}${dm ? `<button class="btn" id="odm">Open DM</button>` : ""}<button class="btn" id="cl">Close</button></div>`;
   $("#dlg").showModal();
   $("#cl").onclick = () => $("#dlg").close();

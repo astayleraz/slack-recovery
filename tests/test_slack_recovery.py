@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import contextlib
 import csv
-import json
 import os
 import stat
 import sys
@@ -25,8 +24,8 @@ def _v8_str(s: str) -> bytes:
     return b'"' + bytes([len(b)]) + b
 
 
-def _build_snappy_blink_v8_blob(email: str = "alice@example.com", text: str = "hi") -> bytes:
-    """Build a >=1024-byte Snappy-wrapped Blink+V8 wire-format Redux persistence blob."""
+def _build_snappy_blink_v8_blob(email: str = "alice@example.com", text: str = "hi", *, small: bool = False) -> bytes:
+    """Build a Snappy-wrapped Blink+V8 wire-format Redux persistence blob (either ~200B or >1KB)."""
     v8_payload = (
         b"\xff\x14"
         + b"o"
@@ -59,9 +58,10 @@ def _build_snappy_blink_v8_blob(email: str = "alice@example.com", text: str = "h
         + _v8_str("Alice")
         + b"{\x02{\x03{\x01{\x02"
     )
-    blink_uncompressed = b"\xff\x15\xfe" + (b"\x00" * 12) + v8_payload + (bytes(range(256)) * 5)
+    tail = b"" if small else (bytes(range(256)) * 5)
+    blink_uncompressed = b"\xff\x15\xfe" + (b"\x00" * 12) + v8_payload + tail
     n = len(blink_uncompressed)
-    varint_n = bytes([(n & 0x7F) | 0x80, n >> 7])
+    varint_n = bytes([n]) if n < 128 else bytes([(n & 0x7F) | 0x80, n >> 7])
     snappy_stream = varint_n + bytes([61 << 2]) + (n - 1).to_bytes(2, "little") + blink_uncompressed
     return b"\xff\x11\x02" + snappy_stream
 
@@ -108,7 +108,6 @@ def _ensure_decoder_modules():
     class _MiniV8Deserializer:
         def __init__(self, stream, host_object_delegate=None):
             self.buf = stream.read()
-            self.pos = 0
             assert self.buf[:2] == b"\xff\x14", f"expected V8 header, got {self.buf[:4]!r}"
             self.pos = 2
 
@@ -188,7 +187,7 @@ def _sample_state(
                 "profile": {
                     "real_name": "Alice Smith",
                     "display_name": "alice",
-                    "title": "Staff Engineer",
+                    "title": '<a href="x" onmouseover="alert(1)">Staff Engineer</a>',
                     "email": email,
                     "phone": "+1-555-0100",
                     "fields": {"Xf1": {"value": "https://github.com/alice", "alt": "alice"}},
@@ -280,6 +279,8 @@ class SlackRecoveryTests(unittest.TestCase):
             self.assertNotIn('</script>" ,', html)
             self.assertIn("<\\/script>", html)
             self.assertNotIn("Math.max(...M[cid]", html)
+            self.assertNotIn('startsWith("<a ")', html)
+            self.assertIn("else if (searching)", html)
 
             with csv_path.open(encoding="utf-8") as fh:
                 rows = list(csv.DictReader(fh))
@@ -313,11 +314,12 @@ class SlackRecoveryTests(unittest.TestCase):
         self.assertIsNotNone(msg)
         self.assertIn("<mailto:a@b.co|a@b.co>", msg["text"])
 
-    def test_serialized_blob_extraction_permissions_and_relative_uris(self):
+    def test_small_blob_permissions_symlinks_and_relative_uris(self):
         with _ensure_decoder_modules(), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
+            scan_root = root / "Backup [2025]"
             blob_dir = (
-                root
+                scan_root
                 / "2026-12-15-080000.backup"
                 / "Users"
                 / "alice"
@@ -329,7 +331,9 @@ class SlackRecoveryTests(unittest.TestCase):
                 / "2"
             )
             blob_dir.mkdir(parents=True)
-            (blob_dir / "22f8").write_bytes(_build_snappy_blink_v8_blob("alice@example.com", "recovered"))
+            small_blob = _build_snappy_blink_v8_blob("alice@example.com", "recovered", small=True)
+            self.assertLess(len(small_blob), 512)
+            (blob_dir / "22f8").write_bytes(small_blob)
 
             work_dir = root / "shared"
             work_dir.mkdir()
@@ -337,10 +341,20 @@ class SlackRecoveryTests(unittest.TestCase):
             prev_cwd = Path.cwd()
             try:
                 os.chdir(work_dir)
-                rc = cli.main(["extract", str(root), "-o", "archive.json"])
+                rc = cli.main(["extract", str(scan_root), "-o", "archive.json"])
                 self.assertEqual(rc, 0)
                 self.assertEqual(stat.S_IMODE(work_dir.stat().st_mode), 0o755)
                 self.assertEqual(stat.S_IMODE((work_dir / "archive.json").stat().st_mode), 0o600)
+
+                victim = work_dir / "victim.txt"
+                victim.write_text("keep-me", encoding="utf-8")
+                os.chmod(victim, 0o644)
+                sym = work_dir / "symlink.html"
+                sym.symlink_to(victim)
+                with self.assertRaises(PermissionError):
+                    cli.main(["view", "archive.json", "-o", str(sym), "--no-open"])
+                self.assertEqual(victim.read_text(encoding="utf-8"), "keep-me")
+                self.assertEqual(stat.S_IMODE(victim.stat().st_mode), 0o644)
 
                 rel_html = Path("slack-snapshot.html")
                 rel_html.write_text("old", encoding="utf-8")
@@ -353,7 +367,7 @@ class SlackRecoveryTests(unittest.TestCase):
                 self.assertTrue(mock_open.call_args[0][0].startswith("file:///"))
 
                 with mock.patch.object(cli.webbrowser, "open") as mock_open_run:
-                    rc_run = cli.main(["run", str(root), "--out-dir", "new-out"])
+                    rc_run = cli.main(["run", str(scan_root), "--out-dir", "new-out"])
                 self.assertEqual(rc_run, 0)
                 mock_open_run.assert_called_once()
                 new_out = work_dir / "new-out"
@@ -363,13 +377,14 @@ class SlackRecoveryTests(unittest.TestCase):
             finally:
                 os.chdir(prev_cwd)
 
-    def test_chronological_revert_and_consecutive_dedup(self):
+    def test_chronological_revert_hex_blob_order_and_tm_mount_matching(self):
         with _ensure_decoder_modules(), tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            blob_a = _build_snappy_blink_v8_blob("reverted@example.com", "msg-a")
-            blob_b = _build_snappy_blink_v8_blob("middle@example.com", "msg-b")
+            blob_a = _build_snappy_blink_v8_blob("reverted@example.com", "msg-a", small=True)
+            blob_b = _build_snappy_blink_v8_blob("middle@example.com", "msg-b", small=True)
+            blob_newer_hex = _build_snappy_blink_v8_blob("hex10@example.com", "msg-10", small=True)
 
-            def make_snap(name: str, payload: bytes):
+            def make_snap(name: str, files: list[tuple[str, bytes]]):
                 d = (
                     root
                     / name
@@ -383,23 +398,38 @@ class SlackRecoveryTests(unittest.TestCase):
                     / "2"
                 )
                 d.mkdir(parents=True)
-                (d / "blob").write_bytes(payload)
+                fixed_ns = 1_700_000_000_000_000_000
+                for fname, payload in files:
+                    p = d / fname
+                    p.write_bytes(payload)
+                    os.utime(p, ns=(fixed_ns, fixed_ns))
 
-            make_snap("2026-12-01-000000.backup", blob_a)
-            make_snap("2026-12-02-000000.backup", blob_a)
-            make_snap("2026-12-08-000000.backup", blob_b)
-            make_snap("2026-12-15-000000.backup", blob_a)
+            make_snap("2026-12-01-000000.backup", [("f", blob_b), ("10", blob_newer_hex)])
+            make_snap("2026-12-02-000000.backup", [("10", blob_newer_hex)])
+            make_snap("2026-12-08-000000.backup", [("11", blob_b)])
+            make_snap("2026-12-15-000000.backup", [("12", blob_a)])
 
             archive = cli.build_archive([root])
             self.assertEqual(
                 [s["snapshot"] for s in archive["sources"]],
                 [
                     "2026-12-01-000000",
+                    "2026-12-01-000000",
                     "2026-12-08-000000",
                     "2026-12-15-000000",
                 ],
             )
             self.assertEqual(archive["users"]["U1"]["email"], "reverted@example.com")
+
+            vol_a = root / "Backups of MacA"
+            vol_a.mkdir()
+            sample_mount = "\n".join([
+                f"/dev/disk5s1 on {vol_a.resolve()} (apfs, local)",
+                "com.apple.TimeMachine.2026-12-01-000000.backup@/dev/disk5s1 on /Volumes/.timemachine/UUID-A/2026-12-01-000000.backup (apfs, read-only)",
+                "com.apple.TimeMachine.2026-12-01-000000.backup@/dev/disk9s2 on /Volumes/.timemachine/UUID-OTHER/2026-12-01-000000.backup (apfs, read-only)",
+            ])
+            matched = cli._timemachine_snapshot_mounts(vol_a, mount_output=sample_mount)
+            self.assertEqual(matched, [Path("/Volumes/.timemachine/UUID-A/2026-12-01-000000.backup")])
 
 
 if __name__ == "__main__":

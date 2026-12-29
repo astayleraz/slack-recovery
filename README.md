@@ -98,6 +98,17 @@ Grant **Full Disk Access** to your terminal or IDE under **System Settings → P
 python3 -m unittest discover -s tests -v
 ```
 
+---
+
+## How This Compares to Other Slack Tools
+
+| Tool | Input Source | Works Offline / Post-Lockout? | Time Machine Multi-Snapshot Merge? | Browsable Offline HTML Viewer + `people.csv`? |
+|------|--------------|-------------------------------|------------------------------------|-----------------------------------------------|
+| **`slack-recovery`** | Local Slack Desktop `IndexedDB` cache, old drives, Time Machine backups | **Yes** (zero credentials, never launches Slack) | **Yes** | **Yes** |
+| [`rusq/slackdump`](https://github.com/rusq/slackdump) | Live Slack API | No (requires active auth token/cookie) | No | Viewer requires dump archive |
+| [`hfaran/slack-export-viewer`](https://github.com/hfaran/slack-export-viewer) | Official workspace `.zip` export | Yes (if you have an admin export) | No | Local Flask server (no desktop cache parser) |
+| [`openclaw/slacrawl`](https://github.com/openclaw/slacrawl) | Live API, export `.zip`, or single Desktop cache dir | Single desktop path → SQLite | No | Terminal TUI / SQL CLI only |
+
 ## License
 
 [MIT](LICENSE)
