@@ -578,10 +578,8 @@ def norm_message(m: dict, files_by_id: dict) -> dict | None:
             files.append(dict(files_by_id.get(f) or _merge_file_meta(None, {"id": f})))
         elif isinstance(f, dict):
             fid = _s(f.get("id"))
-            merged_f = _merge_file_meta(files_by_id.get(fid) if fid else None, f)
-            if fid:
-                files_by_id[fid] = merged_f
-            files.append(dict(merged_f))
+            base_f = files_by_id.get(fid) if fid else None
+            files.append(dict(base_f) if base_f else _merge_file_meta(None, f))
     atts = []
     for a in m.get("attachments") or []:
         if isinstance(a, dict):
@@ -735,11 +733,48 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
         if isinstance(c, dict) and c.get("id"):
             archive["channels"][cid] = norm_channel(c)
     files_by_id: dict[str, dict] = archive.setdefault("files", {})
+    prior_files = {fid: dict(meta) for fid, meta in files_by_id.items()}
+    top_file_ids: set[str] = set()
     for fid, raw_f in (state.get("files") or {}).items():
         if isinstance(raw_f, dict):
             key = _s(raw_f.get("id")) or _s(fid)
             if key:
                 files_by_id[key] = _merge_file_meta(files_by_id.get(key), {"id": key, **raw_f})
+                top_file_ids.add(key)
+    inline_candidates: list[tuple[int, float, str, dict]] = []
+    for cid, msgs in (state.get("messages") or {}).items():
+        if not isinstance(msgs, dict):
+            continue
+        for m in msgs.values():
+            if not isinstance(m, dict):
+                continue
+            try:
+                mts = float(m.get("ts") or 0)
+            except (TypeError, ValueError):
+                mts = 0.0
+            for f in (m.get("files") or []):
+                if isinstance(f, dict) and _s(f.get("id")):
+                    fts = f.get("updated") if isinstance(f.get("updated"), int) else (f.get("timestamp") if isinstance(f.get("timestamp"), int) else 0)
+                    inline_candidates.append((fts, mts, cid, f))
+    changed_inline_keys: set[tuple[str, str]] = set()
+    for _fts, _mts, _cid, f in sorted(inline_candidates, key=lambda x: x[:3]):
+        fid = f["id"]
+        cur = dict(files_by_id.get(fid) or _merge_file_meta(None, {"id": fid}))
+        prior = prior_files.get(fid) or {}
+        for k in _FILE_KEYS:
+            v = f.get(k)
+            valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
+            if not valid:
+                continue
+            if fid in top_file_ids and cur.get(k) is not None:
+                continue
+            is_changed = v != prior.get(k)
+            if (fid, k) in changed_inline_keys and not is_changed:
+                continue
+            cur[k] = v
+            if is_changed:
+                changed_inline_keys.add((fid, k))
+        files_by_id[fid] = cur
     added = 0
     for cid, msgs in (state.get("messages") or {}).items():
         if not isinstance(msgs, dict):

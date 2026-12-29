@@ -734,6 +734,12 @@ console.log(JSON.stringify({
                             "text": "edited",
                             "files": [{"id": "F1", "name": "renamed.txt"}],
                         },
+                        "1700000005.000100": {
+                            "ts": "1700000005.000100",
+                            "user": "U1",
+                            "text": "second ref with stale inline copy",
+                            "files": [{"id": "F1", "name": "notes.txt"}],
+                        },
                         "1700000009.000100": {"ts": "1700000009.000100", "user": "U1", "text": "uses F2", "files": ["F2"]},
                     }
                 },
