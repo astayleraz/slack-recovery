@@ -703,13 +703,12 @@ def norm_channel(c: dict) -> dict:
 
 
 def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
-    """Update archive['files'] chronologically using recency watermarks and per-reference provenance."""
+    """Update archive['files'] chronologically using monotonic recency watermarks and per-source provenance."""
     files_by_id: dict[str, dict] = archive.setdefault("files", {})
     ref_seen: dict[str, object] = archive.setdefault("_file_refs", {})
     max_fts_map: dict[str, int] = archive.setdefault("_file_max_fts", {})
-    val_fts_map: dict[str, int] = archive.setdefault("_file_val_fts", {})
 
-    top_cands: dict[tuple[str, str], tuple[int, object]] = {}
+    raw_top: dict[tuple[str, str], tuple[int, object]] = {}
     for fid, raw_f in (state.get("files") or {}).items():
         if not isinstance(raw_f, dict):
             continue
@@ -723,9 +722,16 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
             v = raw_with_id.get(k)
             valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
             if valid:
-                prev_top = top_cands.get((key, k))
+                prev_top = raw_top.get((key, k))
                 if prev_top is None or fts >= prev_top[0]:
-                    top_cands[(key, k)] = (fts, v)
+                    raw_top[(key, k)] = (fts, v)
+
+    cands_by_fk: dict[tuple[str, str], list[tuple[bool, int, object, object]]] = {}
+    for (fid, k), (fts, v) in raw_top.items():
+        rkey = f"__top__\t\t{fid}\t{k}"
+        prev_ref = ref_seen.get(rkey)
+        ref_seen[rkey] = v
+        cands_by_fk.setdefault((fid, k), []).append((True, fts, v, prev_ref))
 
     inline_raw: list[tuple[float, str, str, dict]] = []
     for cid, msgs in (state.get("messages") or {}).items():
@@ -743,7 +749,6 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                 if isinstance(f, dict) and _s(f.get("id")):
                     inline_raw.append((mts, cid, mts_str, f))
 
-    inline_cands: dict[tuple[str, str], list[tuple[int, object, object]]] = {}
     for _mts, cid, mts_str, f in sorted(inline_raw, key=lambda x: x[:3]):
         fid = f["id"]
         fts = _file_recency_ts(f)
@@ -756,63 +761,53 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
             rkey = f"{cid}\t{mts_str}\t{fid}\t{k}"
             prev_ref = ref_seen.get(rkey)
             ref_seen[rkey] = v
-            inline_cands.setdefault((fid, k), []).append((fts, v, prev_ref))
+            cands_by_fk.setdefault((fid, k), []).append((False, fts, v, prev_ref))
 
-    for fid, k in set(top_cands) | set(inline_cands):
+    for (fid, k), raw_cands in cands_by_fk.items():
         fkey = f"{fid}\t{k}"
         cur_val = files_by_id[fid].get(k)
         prior_max = max_fts_map.get(fkey, 0)
-        val_fts = val_fts_map.get(fkey, 0)
+        snap_max = max([prior_max, *(c[1] for c in raw_cands if c[1] > 0)])
+        cands = [c for c in raw_cands if not (0 < c[1] < snap_max)]
+        if not cands:
+            continue
 
-        top_entry = top_cands.get((fid, k))
-        if top_entry is not None and top_entry[0] > 0 and top_entry[0] < prior_max:
-            top_entry = None
-        inl_entries = [e for e in inline_cands.get((fid, k), []) if not (e[0] > 0 and e[0] < prior_max)]
-
-        ts_vals = [prior_max]
-        if top_entry is not None and top_entry[0] > 0:
-            ts_vals.append(top_entry[0])
-        ts_vals.extend(e[0] for e in inl_entries if e[0] > 0)
-        snap_max = max(ts_vals)
-
-        if top_entry is not None and top_entry[0] > 0 and top_entry[0] < snap_max:
-            top_entry = None
-        inl_entries = [e for e in inl_entries if not (e[0] > 0 and e[0] < snap_max)]
-
-        has_corroborating_cur = cur_val is not None and any(
-            prev_ref is not None and v == prev_ref and v == cur_val for _fts, v, prev_ref in inl_entries
-        )
-
-        chosen: tuple[object, int] | None = None
-        if snap_max > 0:
-            if top_entry is not None and top_entry[0] == snap_max:
-                chosen = (top_entry[1], snap_max)
-            else:
-                ts_inl = [e for e in inl_entries if e[0] == snap_max]
-                if ts_inl:
-                    mutated_ts = [e for e in ts_inl if e[2] is not None and e[1] != e[2]]
-                    pick = mutated_ts[0] if mutated_ts else ts_inl[0]
-                    if snap_max > val_fts or (pick[2] is not None and pick[1] != pick[2]) or cur_val is None:
-                        chosen = (pick[1], snap_max)
-
-        if chosen is None and top_entry is not None and top_entry[0] == 0:
-            has_live_ts_cur = snap_max > 0 and any(e[0] == snap_max and e[1] == cur_val for e in inl_entries)
-            if not has_live_ts_cur:
-                chosen = (top_entry[1], val_fts if top_entry[1] == cur_val else 0)
-
-        if chosen is None:
-            mutated = [v for fts, v, prev_ref in inl_entries if fts == 0 and prev_ref is not None and v != prev_ref]
+        chosen: object | None = None
+        has_Chosen = False
+        if snap_max > prior_max:
+            at_max = [c for c in cands if c[1] == snap_max]
+            top_at_max = [c for c in at_max if c[0]]
+            mut_at_max = [c for c in at_max if c[3] is not None and c[2] != c[3]]
+            pick = (top_at_max or mut_at_max or at_max)[0]
+            chosen = pick[2]
+            has_Chosen = True
+        else:
+            mutated = [c for c in cands if c[3] is not None and c[2] != c[3]]
             if mutated:
-                chosen = (mutated[0], val_fts if mutated[0] == cur_val else 0)
+                ts_mut = [c for c in mutated if snap_max > 0 and c[1] == snap_max]
+                top_mut = [c for c in mutated if c[0]]
+                chosen = (ts_mut or top_mut or mutated)[0][2]
+                has_Chosen = True
+            else:
+                new_top = [c for c in cands if c[0] and c[3] is None and c[2] != cur_val]
+                new_ts_corroboration = snap_max > 0 and any(
+                    not c[0] and c[3] is None and c[1] == snap_max and c[2] == cur_val for c in cands
+                )
+                if new_top and not new_ts_corroboration:
+                    chosen = new_top[0][2]
+                    has_Chosen = True
+                else:
+                    has_corroboration = cur_val is not None and any(c[2] == cur_val for c in cands)
+                    if not has_corroboration:
+                        first_seen = [c for c in cands if c[3] is None and c[2] != cur_val]
+                        if first_seen:
+                            ts_fs = [c for c in first_seen if snap_max > 0 and c[1] == snap_max]
+                            top_fs = [c for c in first_seen if c[0]]
+                            chosen = (ts_fs or top_fs or first_seen)[0][2]
+                            has_Chosen = True
 
-        if chosen is None and not has_corroborating_cur:
-            first_seen = [v for fts, v, prev_ref in inl_entries if fts == 0 and prev_ref is None and v != cur_val]
-            if first_seen:
-                chosen = (first_seen[0], 0)
-
-        if chosen is not None:
-            files_by_id[fid][k] = chosen[0]
-            val_fts_map[fkey] = chosen[1]
+        if has_Chosen:
+            files_by_id[fid][k] = chosen
         if snap_max > prior_max:
             max_fts_map[fkey] = snap_max
 
@@ -950,7 +945,6 @@ def build_archive(roots: list[Path]) -> dict:
 
     archive.pop("_file_refs", None)
     archive.pop("_file_max_fts", None)
-    archive.pop("_file_val_fts", None)
     for cid in list(archive["messages"]):
         archive["messages"][cid] = sorted(archive["messages"][cid].values(), key=lambda m: float(m["ts"]))
         if not archive["messages"][cid]:
