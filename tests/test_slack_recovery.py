@@ -252,7 +252,7 @@ class SlackRecoveryTests(unittest.TestCase):
         }
         cli.merge_state(
             archive,
-            _sample_state("1700000000.000100", "R&amp;D roadmap: a -&gt; b <img src=x onerror=alert(1) ", "old@example.com"),
+            _sample_state("1700000000.000100", "R&amp;D roadmap: a -&gt; b <img src=x onerror=alert(1) `x = _tmp_` ```a *b* c\n> raw```", "old@example.com"),
             "2026-12-01-000000",
             "/snap1",
         )
@@ -407,6 +407,8 @@ console.log(JSON.stringify({
                 self.assertIn("&lt;svg onload=alert(1)//", res["convBody"])
                 self.assertNotIn("<img", res["convBody"])
                 self.assertNotIn("<svg", res["convBody"])
+                self.assertIn("<code>x = _tmp_</code>", res["convBody"])
+                self.assertIn("<pre>a *b* c\n&gt; raw</pre>", res["convBody"])
                 self.assertNotIn("javascript:alert", res["convBody"])
                 self.assertIn('href="https://example.com/ok"', res["convBody"])
                 self.assertIn("&lt;a href=&quot;x&quot; onmouseover=&quot;alert(1)&quot;&gt;Staff Engineer&lt;/a&gt;", res["dlgHTML"])
@@ -690,11 +692,23 @@ console.log(JSON.stringify({
         with self.assertRaises(ValueError):
             cli._snappy_decompress(bytes([4, (0 << 2) | 1, 5]))
 
-        dated_blob = Path("/tmp/dummy")
-        p1 = Path("/Volumes/Backups-2024-01-01-000000/2026-12-01-000000.backup/Data/Users/user-2023-05-05-000000/Library/Application Support/Slack")
-        p2 = Path("/Volumes/Backups-2024-01-01-000000/2026-12-15-080000.backup/Data/Users/alice/Library/Application Support/Slack")
-        self.assertEqual(cli.snapshot_label(p1, dated_blob), "2026-12-01-000000")
-        self.assertEqual(cli.snapshot_label(p2, dated_blob), "2026-12-15-080000")
+        with tempfile.NamedTemporaryFile() as tf:
+            dated_blob = Path(tf.name)
+            p1 = Path("/Volumes/Backups-2024-01-01-000000/2026-12-01-000000.backup/Data/Users/user-2023-05-05-000000/Library/Application Support/Slack")
+            p2 = Path("/Volumes/Backups-2024-01-01-000000/2026-12-15-080000.backup/Data/Users/alice/Library/Application Support/Slack")
+            p_live = Path("/Volumes/Backups-2024-01-01-000000/Users/alice/Library/Application Support/Slack")
+            self.assertEqual(cli.snapshot_label(p1, dated_blob), "2026-12-01-000000")
+            self.assertEqual(cli.snapshot_label(p2, dated_blob), "2026-12-15-080000")
+            self.assertTrue(cli.snapshot_label(p_live, dated_blob).endswith(" (live)"))
+
+        custom_mount = "\n".join([
+            "/dev/disk7s1 on /Volumes/CustomVault (apfs, local, noowners)",
+            "/dev/disk8s1 on /Volumes/ThumbDrive (exfat, local)",
+        ])
+        with mock.patch.object(Path, "resolve", autospec=True, side_effect=lambda self_p: self_p):
+            self.assertTrue(cli._is_timemachine_volume(Path("/Volumes/CustomVault"), mount_output=custom_mount))
+            self.assertFalse(cli._is_timemachine_volume(Path("/Volumes/ThumbDrive"), mount_output=custom_mount))
+            self.assertFalse(cli._is_timemachine_volume(Path("/Volumes/CustomVault/Users/alice"), mount_output=custom_mount))
 
         archive = {"generated_at": "2026-12-29T00:00:00", "sources": [], "teams": {}, "users": {}, "channels": {}, "messages": {}}
         state1 = _sample_state("1700000000.000100", "hello", "alice@company.com")
@@ -704,13 +718,16 @@ console.log(JSON.stringify({
 
         cli.merge_state(
             archive,
-            {"members": {"U1": {"id": "U1", "name": "alice2"}}, "messages": {}},
+            {
+                "members": {"U1": {"id": "U1", "name": "alice2"}},
+                "messages": {"C1": {"1700000000.000100": {"ts": "1700000000.000100", "user": "U1", "text": "edited", "files": ["F1"]}}},
+            },
             "2026-12-08-000000",
             "/snap2",
         )
         cli.merge_state(
             archive,
-            {"members": {"U1": {"id": "U1", "profile": {}}}, "messages": {}},
+            {"members": {"U1": {"id": "U1", "profile": {"fields": {}}}}, "messages": {}},
             "2026-12-10-000000",
             "/snap3",
         )
@@ -720,19 +737,21 @@ console.log(JSON.stringify({
         self.assertEqual(u1["phone"], "+1-555-0100")
         self.assertIn("Staff Engineer", u1["title"])
         self.assertEqual({f["label"]: f["value"] for f in u1["fields"]}, {"GitHub": "https://github.com/alice", "Team": "Platform"})
+        self.assertEqual(archive["messages"]["C1"]["1700000000.000100"]["files"][0]["name"], "notes.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000000.000100"]["files"][0]["size"], 42)
 
         cli.merge_state(
             archive,
             {
-                "teams": state1["teams"],
                 "members": {
                     "U1": {
                         "id": "U1",
                         "profile": {
                             "title": "",
-                            "fields": {"Xf1": {"value": ""}},
+                            "fields": {"Xf1": {"value": ""}, "Xf2": {"value": "Core Infra"}},
                         },
-                    }
+                    },
+                    "U2": {"id": "U2", "real_name": ""},
                 },
                 "messages": {},
             },
@@ -742,7 +761,8 @@ console.log(JSON.stringify({
         u1_after = archive["users"]["U1"]
         self.assertIsNone(u1_after["title"])
         self.assertEqual(u1_after["email"], "alice@company.com")
-        self.assertEqual(u1_after["fields"], [{"label": "Team", "value": "Platform", "alt": None}])
+        self.assertEqual(u1_after["fields"], [{"id": "Xf2", "label": "Team", "value": "Core Infra", "alt": None}])
+        self.assertIsNone(archive["users"]["U2"]["real_name"])
 
         with _ensure_decoder_modules(), tempfile.TemporaryDirectory() as tmp:
             base = Path(tmp) / "Backups-2024-01-01-000000"

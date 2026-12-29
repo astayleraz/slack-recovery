@@ -106,51 +106,64 @@ def _safe_is_slack_dir(p: Path, warnings: list[str] | None = None) -> bool:
         return False
 
 
-def _is_timemachine_volume(root: Path) -> bool:
-    try:
-        return (
-            str(root).startswith("/Volumes/")
-            and (
-                "Backups of " in root.name
-                or (root / "backup_manifest.plist").exists()
-                or (root / "Backups.backupdb").exists()
-                or any(root.glob("*.previous"))
-            )
-        )
-    except OSError:
-        return False
-
-
-def _timemachine_mounted_map(vol_root: Path, mount_output: str | None = None) -> tuple[str | None, dict[str, Path]]:
+def _timemachine_mount_info(vol_root: Path, mount_output: str | None = None) -> tuple[str | None, str | None, dict[str, Path]]:
     if mount_output is None:
         if sys.platform != "darwin":
-            return None, {}
+            return None, None, {}
         try:
             res = subprocess.run(["mount"], capture_output=True, text=True, check=False)
         except OSError:
-            return None, {}
+            return None, None, {}
         mount_output = res.stdout
 
     target = str(vol_root.resolve())
-    entries: list[tuple[str, str]] = []
+    entries: list[tuple[str, str, str]] = []
     dev: str | None = None
+    fs_type: str | None = None
     for line in mount_output.splitlines():
         if " on " not in line or " (" not in line:
             continue
         spec, rest = line.split(" on ", 1)
-        mp = rest.rsplit(" (", 1)[0]
-        entries.append((spec, mp))
+        mp, flags_part = rest.rsplit(" (", 1)
+        fstype = flags_part.rstrip(")").split(",", 1)[0].strip().lower()
+        entries.append((spec, mp, fstype))
         if mp == target:
             dev = spec
+            fs_type = fstype
     if not dev:
-        return None, {}
+        return None, None, {}
     suffix = f"@{dev}"
     mounted: dict[str, Path] = {}
-    for spec, mp in entries:
+    for spec, mp, _fstype in entries:
         if spec.endswith(suffix):
             snap_name = spec[: -len(suffix)]
             mounted[snap_name] = Path(mp)
+    return dev, fs_type, mounted
+
+
+def _timemachine_mounted_map(vol_root: Path, mount_output: str | None = None) -> tuple[str | None, dict[str, Path]]:
+    dev, _fs_type, mounted = _timemachine_mount_info(vol_root, mount_output=mount_output)
     return dev, mounted
+
+
+def _is_timemachine_volume(root: Path, mount_output: str | None = None) -> bool:
+    has_markers = "Backups of " in root.name
+    if not has_markers:
+        with contextlib.suppress(OSError):
+            has_markers = (
+                (root / "backup_manifest.plist").exists()
+                or (root / "Backups.backupdb").exists()
+                or any(e.name.endswith(".previous") for e in os.scandir(root))
+            )
+    if str(root).startswith("/Volumes/") and has_markers:
+        return True
+    with contextlib.suppress(OSError):
+        dev, fs_type, mounted = _timemachine_mount_info(root, mount_output=mount_output)
+        if mounted:
+            return True
+        if dev and "@" not in dev and fs_type == "apfs" and str(root.resolve()).startswith("/Volumes/"):
+            return True
+    return False
 
 
 def _list_apfs_timemachine_snapshots(
@@ -348,16 +361,16 @@ def open_slack_dirs(root: Path, warnings: list[str] | None = None):
 
 
 def snapshot_label(path: Path, blob: Path) -> str:
-    """Use the deepest snapshot timestamp component in path so dated parent folders do not shadow snapshot names."""
+    """Extract timestamp only from actual snapshot path components so dated ancestor folders never mislabel live caches."""
     for part in reversed(path.parts):
-        if SNAP_RE.fullmatch(part) or part.endswith((".backup", ".previous", ".local")):
+        if (
+            SNAP_RE.fullmatch(part)
+            or part.startswith("com.apple.TimeMachine.")
+            or part.endswith((".backup", ".previous", ".local", ".inProgress", ".inprogress"))
+        ):
             m = SNAP_RE.search(part)
             if m:
                 return m.group(1)
-    for part in reversed(path.parts):
-        m = SNAP_RE.search(part)
-        if m:
-            return m.group(1)
     return dt.datetime.fromtimestamp(blob.stat().st_mtime).strftime("%Y-%m-%d-%H%M%S") + " (live)"
 
 
@@ -537,6 +550,21 @@ def blocks_text(blocks) -> str:
     return "".join(out).strip()
 
 
+_FILE_KEYS = ("id", "name", "title", "pretty_type", "permalink", "size")
+
+
+def _merge_file_meta(prev_f: dict | None, raw_f: dict) -> dict:
+    out = dict(prev_f) if prev_f else {k: None for k in _FILE_KEYS}
+    for k in _FILE_KEYS:
+        v = raw_f.get(k)
+        if k == "size":
+            if isinstance(v, int) and not isinstance(v, bool):
+                out[k] = v
+        elif _s(v):
+            out[k] = v
+    return out
+
+
 def norm_message(m: dict, files_by_id: dict) -> dict | None:
     ts = _s(m.get("ts"))
     if not ts:
@@ -547,9 +575,13 @@ def norm_message(m: dict, files_by_id: dict) -> dict | None:
     files = []
     for f in m.get("files") or []:
         if isinstance(f, str):
-            f = files_by_id.get(f, {"id": f})
-        if isinstance(f, dict):
-            files.append({k: f.get(k) for k in ("id", "name", "title", "pretty_type", "permalink", "size")})
+            files.append(dict(files_by_id.get(f) or _merge_file_meta(None, {"id": f})))
+        elif isinstance(f, dict):
+            fid = _s(f.get("id"))
+            merged_f = _merge_file_meta(files_by_id.get(fid) if fid else None, f)
+            if fid:
+                files_by_id[fid] = merged_f
+            files.append(dict(merged_f))
     atts = []
     for a in m.get("attachments") or []:
         if isinstance(a, dict):
@@ -573,7 +605,7 @@ def norm_user(u: dict, labels: dict) -> dict:
     fields = []
     for fid, fv in (p.get("fields") or {}).items():
         if isinstance(fv, dict) and _s(fv.get("value")):
-            fields.append({"label": labels.get(fid, fid), "value": fv["value"], "alt": _s(fv.get("alt"))})
+            fields.append({"id": fid, "label": labels.get(fid, fid), "value": fv["value"], "alt": _s(fv.get("alt"))})
     return {
         "id": u.get("id"),
         "name": _s(u.get("name")),
@@ -627,18 +659,23 @@ def _merge_user(prev: dict | None, raw_u: dict, labels: dict) -> dict:
             if pkey in prof:
                 out[key] = inc[key]
         if "fields" in prof:
-            if prof["fields"] is None or prof["fields"] == {}:
-                out["fields"] = []
-            elif isinstance(prof["fields"], dict):
-                merged_fields = {f["label"]: f for f in (prev.get("fields") or [])}
-                for fid, fv in prof["fields"].items():
+            raw_fields = prof["fields"]
+            if isinstance(raw_fields, dict) and raw_fields:
+                merged_fields: dict[str, dict] = {}
+                for f in (prev.get("fields") or []):
+                    fk = f.get("id") or f["label"]
+                    entry = dict(f)
+                    if entry.get("id") and entry["id"] in labels:
+                        entry["label"] = labels[entry["id"]]
+                    merged_fields[fk] = entry
+                for fid, fv in raw_fields.items():
                     lbl = labels.get(fid, fid)
                     if isinstance(fv, dict) and _s(fv.get("value")):
-                        merged_fields[lbl] = {"label": lbl, "value": fv["value"], "alt": _s(fv.get("alt"))}
+                        merged_fields[fid] = {"id": fid, "label": lbl, "value": fv["value"], "alt": _s(fv.get("alt"))}
                     else:
-                        merged_fields.pop(lbl, None)
+                        merged_fields.pop(fid, None)
                 out["fields"] = list(merged_fields.values())
-    elif "real_name" in raw_u and inc["real_name"]:
+    elif "real_name" in raw_u:
         out["real_name"] = inc["real_name"]
     return out
 
@@ -660,24 +697,55 @@ def norm_channel(c: dict) -> dict:
 
 
 def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
-    labels = {}
+    labels: dict[str, str] = {}
+    for t in archive["teams"].values():
+        if isinstance(t, dict) and isinstance(t.get("field_labels"), dict):
+            labels.update(t["field_labels"])
     for t in (state.get("teams") or {}).values():
-        if not isinstance(t, dict):
+        if not isinstance(t, dict) or not t.get("id"):
             continue
-        archive["teams"][t.get("id")] = {"id": t.get("id"), "name": t.get("name"), "domain": t.get("domain")}
+        tid = t["id"]
+        prev_t = archive["teams"].get(tid) if isinstance(archive["teams"].get(tid), dict) else {}
+        t_labels = dict(prev_t.get("field_labels") or {})
         for f in ((t.get("profile") or {}).get("fields") or []):
-            if isinstance(f, dict) and f.get("id"):
-                labels[f["id"]] = f.get("label") or f["id"]
+            if isinstance(f, dict) and _s(f.get("id")):
+                fid = f["id"]
+                lbl = _s(f.get("label")) or t_labels.get(fid) or fid
+                t_labels[fid] = lbl
+                labels[fid] = lbl
+        archive["teams"][tid] = {
+            "id": tid,
+            "name": _s(t.get("name")) or prev_t.get("name"),
+            "domain": _s(t.get("domain")) or prev_t.get("domain"),
+            "field_labels": t_labels,
+        }
     for uid, u in (state.get("members") or {}).items():
         if isinstance(u, dict) and u.get("id"):
             archive["users"][uid] = _merge_user(archive["users"].get(uid), u, labels)
+    if labels:
+        for u in archive["users"].values():
+            for f in (u.get("fields") or []):
+                fid = f.get("id")
+                if fid and fid in labels:
+                    f["label"] = labels[fid]
     for bid, b in (state.get("bots") or {}).items():
         if isinstance(b, dict) and bid not in archive["users"]:
             archive["users"][bid] = {"id": bid, "name": _s(b.get("name")), "real_name": _s(b.get("name")), "is_bot": True, "fields": []}
     for cid, c in (state.get("channels") or {}).items():
         if isinstance(c, dict) and c.get("id"):
             archive["channels"][cid] = norm_channel(c)
-    files_by_id = {k: v for k, v in (state.get("files") or {}).items() if isinstance(v, dict)}
+    files_by_id: dict[str, dict] = {}
+    for msgs_bucket in archive["messages"].values():
+        iter_msgs = msgs_bucket.values() if isinstance(msgs_bucket, dict) else msgs_bucket
+        for em in iter_msgs:
+            for ef in (em.get("files") or []):
+                if isinstance(ef, dict) and _s(ef.get("id")):
+                    files_by_id[ef["id"]] = _merge_file_meta(files_by_id.get(ef["id"]), ef)
+    for fid, raw_f in (state.get("files") or {}).items():
+        if isinstance(raw_f, dict):
+            key = _s(raw_f.get("id")) or _s(fid)
+            if key:
+                files_by_id[key] = _merge_file_meta(files_by_id.get(key), {"id": key, **raw_f})
     added = 0
     for cid, msgs in (state.get("messages") or {}).items():
         if not isinstance(msgs, dict):

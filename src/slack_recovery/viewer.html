@@ -108,19 +108,21 @@ function highlightHTML(html, hlq) {
 function mrkdwn(t, hlq) {
   if (!t) return "";
   const parts = []; let last = 0;
-  const tokRe = /<([^<>]+)>/g; let m;
+  const tokRe = /<((?:[@#!]|[a-z][a-z0-9+.-]*:)[^<>\n]*)>/gi; let m;
   const inline = s => {
-    s = s.replace(/&(?!amp;|lt;|gt;|quot;|#39;|#\d+;)/g, "&amp;")
+    s = s.replace(/\u0000/g, "")
+         .replace(/&(?!amp;|lt;|gt;|quot;|#39;|#\d+;)/g, "&amp;")
          .replace(/</g, "&lt;")
          .replace(/>/g, "&gt;")
          .replace(/"/g, "&quot;");
-    s = s.replace(/```([\s\S]*?)```/g, (_, x) => `<pre>${x}</pre>`)
-         .replace(/`([^`\n]+)`/g, "<code>$1</code>")
+    const codes = [];
+    s = s.replace(/```([\s\S]*?)```/g, (_, x) => `<\u0000${codes.push(`<pre>${highlightHTML(x, hlq)}</pre>`) - 1}>`)
+         .replace(/`([^`\n]+)`/g, (_, x) => `<\u0000${codes.push(`<code>${highlightHTML(x, hlq)}</code>`) - 1}>`)
          .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<b>$2</b>")
          .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
          .replace(/(^|[\s(])~([^~\n]+)~(?=[\s).,!?:;]|$)/g, "$1<s>$2</s>")
          .replace(/^&gt; ?(.*)$/gm, '<span class="att">$1</span>');
-    return highlightHTML(s, hlq);
+    return highlightHTML(s, hlq).replace(/<\u0000(\d+)>/g, (_, i) => codes[+i]);
   };
   while ((m = tokRe.exec(t))) {
     parts.push(inline(t.slice(last, m.index)));
