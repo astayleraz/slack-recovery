@@ -825,8 +825,13 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                             chosen_cand = (ts_fs or first_seen)[0]
 
         if chosen_cand is not None:
-            pending_top_map.pop(fkey, None)
             chosen_val = chosen_cand[2]
+            if chosen_val != cur_val or chosen_cand[0]:
+                pending_top_map.pop(fkey, None)
+            else:
+                top_other = [c[2] for c in cands if c[0] and c[2] != cur_val]
+                if top_other:
+                    pending_top_map[fkey] = top_other[0]
             if cur_val is not None and cur_val != chosen_val and cur_val not in sup:
                 sup.append(cur_val)
             if chosen_val in sup:

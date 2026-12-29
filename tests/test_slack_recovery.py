@@ -932,6 +932,16 @@ console.log(JSON.stringify({
                 "files": {"F13": {"id": "F13", "name": "f13-deferred.txt"}},
                 "messages": {"C1": {"1700000020.500000": {"ts": "1700000020.500000", "user": "U1", "text": "F13b repeat@200", "files": [{"id": "F13", "name": "f13-cur.txt", "updated": 200}]}}},
             },
+            "2026-12-14-065000",
+            "/snap3k2",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000020.500000"]["files"][0]["name"], "f13-cur.txt")
+        cli.merge_state(
+            archive,
+            {
+                "files": {"F13": {"id": "F13", "name": "f13-deferred.txt"}},
+                "messages": {"C1": {"1700000020.500000": {"ts": "1700000020.500000", "user": "U1", "text": "F13b advance@300", "files": [{"id": "F13", "name": "f13-cur.txt", "updated": 300}]}}},
+            },
             "2026-12-14-070000",
             "/snap3l",
         )
