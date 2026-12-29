@@ -909,6 +909,40 @@ console.log(JSON.stringify({
             "/snap3i",
         )
         self.assertEqual(archive["messages"]["C1"]["1700000019.000100"]["files"][0]["name"], "f12-old.txt")
+
+        cli.merge_state(
+            archive,
+            {"messages": {"C1": {"1700000020.000100": {"ts": "1700000020.000100", "user": "U1", "text": "F13a", "files": [{"id": "F13", "name": "f13-cur.txt", "updated": 200}]}}}},
+            "2026-12-14-050000",
+            "/snap3j",
+        )
+        cli.merge_state(
+            archive,
+            {
+                "files": {"F13": {"id": "F13", "name": "f13-deferred.txt"}},
+                "messages": {"C1": {"1700000020.500000": {"ts": "1700000020.500000", "user": "U1", "text": "F13b new@200", "files": [{"id": "F13", "name": "f13-cur.txt", "updated": 200}]}}},
+            },
+            "2026-12-14-060000",
+            "/snap3k",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000020.500000"]["files"][0]["name"], "f13-cur.txt")
+        cli.merge_state(
+            archive,
+            {
+                "files": {"F13": {"id": "F13", "name": "f13-deferred.txt"}},
+                "messages": {"C1": {"1700000020.500000": {"ts": "1700000020.500000", "user": "U1", "text": "F13b repeat@200", "files": [{"id": "F13", "name": "f13-cur.txt", "updated": 200}]}}},
+            },
+            "2026-12-14-070000",
+            "/snap3l",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000020.500000"]["files"][0]["name"], "f13-cur.txt")
+        cli.merge_state(
+            archive,
+            {"files": {"F13": {"id": "F13", "name": "f13-deferred.txt"}}, "messages": {}},
+            "2026-12-14-080000",
+            "/snap3m",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000020.500000"]["files"][0]["name"], "f13-deferred.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000007.500000"]["files"][0]["name"], "f7-cur.txt")
         u1 = archive["users"]["U1"]
         self.assertEqual(u1["name"], "alice2")

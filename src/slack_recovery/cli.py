@@ -800,7 +800,8 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                     first_seen_ts_corroboration = snap_max > 0 and any(
                         not c[0] and c[3] is None and c[1] == snap_max and c[2] == cur_val for c in cands
                     )
-                    blocked = any_ts_corroboration if tv in sup else first_seen_ts_corroboration
+                    is_pending = pend_v is not None and tv == pend_v
+                    blocked = any_ts_corroboration if (tv in sup or is_pending) else first_seen_ts_corroboration
                     if blocked:
                         pending_top_map[fkey] = tv
                     else:
