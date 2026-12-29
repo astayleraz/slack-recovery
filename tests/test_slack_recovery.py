@@ -252,7 +252,11 @@ class SlackRecoveryTests(unittest.TestCase):
         }
         cli.merge_state(
             archive,
-            _sample_state("1700000000.000100", "R&amp;D roadmap: a -&gt; b <img src=x onerror=alert(1) `x = _tmp_` ```a *b* c\n> raw```", "old@example.com"),
+            _sample_state(
+                "1700000000.000100",
+                "R&amp;D roadmap: a -&gt; b <img src=x onerror=alert(1) `x = _tmp_ <https://demo.test>` ```a *b* c <@U1>\n> raw```",
+                "old@example.com",
+            ),
             "2026-12-01-000000",
             "/snap1",
         )
@@ -407,8 +411,8 @@ console.log(JSON.stringify({
                 self.assertIn("&lt;svg onload=alert(1)//", res["convBody"])
                 self.assertNotIn("<img", res["convBody"])
                 self.assertNotIn("<svg", res["convBody"])
-                self.assertIn("<code>x = _tmp_</code>", res["convBody"])
-                self.assertIn("<pre>a *b* c\n&gt; raw</pre>", res["convBody"])
+                self.assertIn("<code>x = _tmp_ &lt;https://demo.test&gt;</code>", res["convBody"])
+                self.assertIn("<pre>a *b* c &lt;@U1&gt;\n&gt; raw</pre>", res["convBody"])
                 self.assertNotIn("javascript:alert", res["convBody"])
                 self.assertIn('href="https://example.com/ok"', res["convBody"])
                 self.assertIn("&lt;a href=&quot;x&quot; onmouseover=&quot;alert(1)&quot;&gt;Staff Engineer&lt;/a&gt;", res["dlgHTML"])
@@ -714,20 +718,35 @@ console.log(JSON.stringify({
         state1 = _sample_state("1700000000.000100", "hello", "alice@company.com")
         state1["teams"]["T1"]["profile"]["fields"].append({"id": "Xf2", "label": "Team"})
         state1["members"]["U1"]["profile"]["fields"]["Xf2"] = {"value": "Platform", "alt": ""}
+        state1["files"]["F2"] = {"id": "F2", "name": "orphan.pdf", "title": "Orphan", "pretty_type": "PDF", "size": 99}
+        state1["messages"]["C1"]["1700000005.000100"] = {"ts": "1700000005.000100", "user": "U1", "text": "second ref", "files": ["F1"]}
         cli.merge_state(archive, state1, "2026-12-01-000000", "/snap1")
 
         cli.merge_state(
             archive,
             {
                 "members": {"U1": {"id": "U1", "name": "alice2"}},
-                "messages": {"C1": {"1700000000.000100": {"ts": "1700000000.000100", "user": "U1", "text": "edited", "files": ["F1"]}}},
+                "messages": {
+                    "C1": {
+                        "1700000000.000100": {
+                            "ts": "1700000000.000100",
+                            "user": "U1",
+                            "text": "edited",
+                            "files": [{"id": "F1", "name": "renamed.txt"}],
+                        },
+                        "1700000009.000100": {"ts": "1700000009.000100", "user": "U1", "text": "uses F2", "files": ["F2"]},
+                    }
+                },
             },
             "2026-12-08-000000",
             "/snap2",
         )
         cli.merge_state(
             archive,
-            {"members": {"U1": {"id": "U1", "profile": {"fields": {}}}}, "messages": {}},
+            {
+                "members": {"U1": {"id": "U1", "profile": {"fields": {}}}},
+                "messages": {"C1": {"1700000012.000100": {"ts": "1700000012.000100", "user": "U1", "text": "third F1 ref", "files": ["F1"]}}},
+            },
             "2026-12-10-000000",
             "/snap3",
         )
@@ -737,8 +756,11 @@ console.log(JSON.stringify({
         self.assertEqual(u1["phone"], "+1-555-0100")
         self.assertIn("Staff Engineer", u1["title"])
         self.assertEqual({f["label"]: f["value"] for f in u1["fields"]}, {"GitHub": "https://github.com/alice", "Team": "Platform"})
-        self.assertEqual(archive["messages"]["C1"]["1700000000.000100"]["files"][0]["name"], "notes.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000000.000100"]["files"][0]["name"], "renamed.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000000.000100"]["files"][0]["size"], 42)
+        self.assertEqual(archive["messages"]["C1"]["1700000005.000100"]["files"][0]["name"], "renamed.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000012.000100"]["files"][0]["name"], "renamed.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000009.000100"]["files"][0]["name"], "orphan.pdf")
 
         cli.merge_state(
             archive,

@@ -104,40 +104,51 @@ function highlightHTML(html, hlq) {
   }).join("");
 }
 
-// Slack mrkdwn -> safe HTML. Escapes any raw < or > outside valid <...> Slack tokens.
+// Slack mrkdwn -> safe HTML. Splits code blocks/spans first, then parses valid Slack <...> tokens and escapes raw < or >.
 function mrkdwn(t, hlq) {
   if (!t) return "";
-  const parts = []; let last = 0;
-  const tokRe = /<((?:[@#!]|[a-z][a-z0-9+.-]*:)[^<>\n]*)>/gi; let m;
-  const inline = s => {
-    s = s.replace(/\u0000/g, "")
-         .replace(/&(?!amp;|lt;|gt;|quot;|#39;|#\d+;)/g, "&amp;")
-         .replace(/</g, "&lt;")
-         .replace(/>/g, "&gt;")
-         .replace(/"/g, "&quot;");
-    const codes = [];
-    s = s.replace(/```([\s\S]*?)```/g, (_, x) => `<\u0000${codes.push(`<pre>${highlightHTML(x, hlq)}</pre>`) - 1}>`)
-         .replace(/`([^`\n]+)`/g, (_, x) => `<\u0000${codes.push(`<code>${highlightHTML(x, hlq)}</code>`) - 1}>`)
-         .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<b>$2</b>")
-         .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
-         .replace(/(^|[\s(])~([^~\n]+)~(?=[\s).,!?:;]|$)/g, "$1<s>$2</s>")
-         .replace(/^&gt; ?(.*)$/gm, '<span class="att">$1</span>');
-    return highlightHTML(s, hlq).replace(/<\u0000(\d+)>/g, (_, i) => codes[+i]);
+  const escText = s => String(s)
+    .replace(/\u0000/g, "")
+    .replace(/&(?!amp;|lt;|gt;|quot;|#39;|#\d+;)/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+  const fmtNonCode = chunk => {
+    const parts = []; let last = 0, m;
+    const tokRe = /<((?:[@#!]|[a-z][a-z0-9+.-]*:)[^<>\n]*)>/gi;
+    const inline = s => highlightHTML(
+      escText(s)
+        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<b>$2</b>")
+        .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
+        .replace(/(^|[\s(])~([^~\n]+)~(?=[\s).,!?:;]|$)/g, "$1<s>$2</s>")
+        .replace(/^&gt; ?(.*)$/gm, '<span class="att">$1</span>'),
+      hlq
+    );
+    while ((m = tokRe.exec(chunk))) {
+      parts.push(inline(chunk.slice(last, m.index)));
+      const [target, label] = m[1].split("|");
+      const rawUrl = unent(target);
+      const href = safeHref(rawUrl);
+      if (target[0] === "@") parts.push(`<span class="mention" data-user="${esc(target.slice(1))}">@${highlightHTML(esc(unent(label || uname(target.slice(1)))), hlq)}</span>`);
+      else if (target[0] === "#") parts.push(`<span class="mention" data-chan="${esc(target.slice(1))}">#${highlightHTML(esc(unent(label || (C[target.slice(1)] || {}).name || target.slice(1))), hlq)}</span>`);
+      else if (target[0] === "!") parts.push(`<span class="mention">@${esc((label || target.slice(1)).replace(/^subteam\^\w+/, "group"))}</span>`);
+      else if (href) parts.push(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label ? inline(label) : highlightHTML(esc(href), hlq)}</a>`);
+      else parts.push(highlightHTML(esc(unent(m[0])), hlq));
+      last = tokRe.lastIndex;
+    }
+    parts.push(inline(chunk.slice(last)));
+    return parts.join("");
   };
-  while ((m = tokRe.exec(t))) {
-    parts.push(inline(t.slice(last, m.index)));
-    const [target, label] = m[1].split("|");
-    const rawUrl = unent(target);
-    const href = safeHref(rawUrl);
-    if (target[0] === "@") parts.push(`<span class="mention" data-user="${esc(target.slice(1))}">@${highlightHTML(esc(unent(label || uname(target.slice(1)))), hlq)}</span>`);
-    else if (target[0] === "#") parts.push(`<span class="mention" data-chan="${esc(target.slice(1))}">#${highlightHTML(esc(unent(label || (C[target.slice(1)] || {}).name || target.slice(1))), hlq)}</span>`);
-    else if (target[0] === "!") parts.push(`<span class="mention">@${esc((label || target.slice(1)).replace(/^subteam\^\w+/, "group"))}</span>`);
-    else if (href) parts.push(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label ? inline(label) : highlightHTML(esc(href), hlq)}</a>`);
-    else parts.push(highlightHTML(esc(unent(m[0])), hlq));
-    last = tokRe.lastIndex;
+  const out = []; let pos = 0, cm;
+  const codeRe = /```([\s\S]*?)```|`([^`\n]+)`/g;
+  while ((cm = codeRe.exec(t))) {
+    out.push(fmtNonCode(t.slice(pos, cm.index)));
+    if (cm[1] !== undefined) out.push(`<pre>${highlightHTML(escText(cm[1]), hlq)}</pre>`);
+    else out.push(`<code>${highlightHTML(escText(cm[2]), hlq)}</code>`);
+    pos = codeRe.lastIndex;
   }
-  parts.push(inline(t.slice(last)));
-  return parts.join("");
+  out.push(fmtNonCode(t.slice(pos)));
+  return out.join("");
 }
 
 function msgHTML(m, cid, hlq, isReply) {

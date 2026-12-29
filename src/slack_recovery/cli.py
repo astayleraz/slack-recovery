@@ -734,13 +734,7 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
     for cid, c in (state.get("channels") or {}).items():
         if isinstance(c, dict) and c.get("id"):
             archive["channels"][cid] = norm_channel(c)
-    files_by_id: dict[str, dict] = {}
-    for msgs_bucket in archive["messages"].values():
-        iter_msgs = msgs_bucket.values() if isinstance(msgs_bucket, dict) else msgs_bucket
-        for em in iter_msgs:
-            for ef in (em.get("files") or []):
-                if isinstance(ef, dict) and _s(ef.get("id")):
-                    files_by_id[ef["id"]] = _merge_file_meta(files_by_id.get(ef["id"]), ef)
+    files_by_id: dict[str, dict] = archive.setdefault("files", {})
     for fid, raw_f in (state.get("files") or {}).items():
         if isinstance(raw_f, dict):
             key = _s(raw_f.get("id")) or _s(fid)
@@ -758,6 +752,13 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
                     added += nm["ts"] not in bucket
                     bucket[nm["ts"]] = nm
         archive["channels"].setdefault(cid, {"id": cid, "name": cid, "kind": "channel", "members": []})
+    for msgs_bucket in archive["messages"].values():
+        iter_msgs = msgs_bucket.values() if isinstance(msgs_bucket, dict) else msgs_bucket
+        for em in iter_msgs:
+            em["files"] = [
+                dict(files_by_id[ef["id"]]) if isinstance(ef, dict) and _s(ef.get("id")) and ef["id"] in files_by_id else ef
+                for ef in (em.get("files") or [])
+            ]
     archive["sources"].append({"snapshot": label, "path": source, "new_messages": added})
     return archive
 
@@ -771,6 +772,7 @@ def build_archive(roots: list[Path]) -> dict:
         "teams": {},
         "users": {},
         "channels": {},
+        "files": {},
         "messages": {},
     }
     with contextlib.ExitStack() as stack:
