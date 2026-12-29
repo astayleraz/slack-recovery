@@ -70,14 +70,29 @@ HEX_RE = re.compile(r"^[0-9a-fA-F]+$")
 
 
 def _record_warning(msg: str, warnings: list[str] | None) -> None:
-    print(f"! warning: {msg}", file=sys.stderr)
     if warnings is not None:
+        if msg in warnings:
+            return
         warnings.append(msg)
+    print(f"! warning: {msg}", file=sys.stderr)
 
 
 # ---------------------------------------------------------------- discovery
+def _dir_exists_raising(p: Path) -> bool:
+    """Return True if p is an accessible directory; raise PermissionError/OSError instead of swallowing (unlike Python 3.13 Path.is_dir)."""
+    try:
+        st = p.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    return stat.S_ISDIR(st.st_mode)
+
+
 def is_slack_dir(p: Path) -> bool:
-    return (p / "IndexedDB").is_dir() and any((p / "IndexedDB").glob("*slack.com*.indexeddb.*"))
+    idb = p / "IndexedDB"
+    if not _dir_exists_raising(idb):
+        return False
+    with os.scandir(idb) as it:
+        return any("slack.com" in e.name and ".indexeddb." in e.name for e in it)
 
 
 def _safe_is_slack_dir(p: Path, warnings: list[str] | None = None) -> bool:
@@ -85,6 +100,9 @@ def _safe_is_slack_dir(p: Path, warnings: list[str] | None = None) -> bool:
         return is_slack_dir(p)
     except PermissionError as exc:
         _record_warning(f"permission denied: {p} ({exc}; grant Full Disk Access to your terminal)", warnings)
+        return False
+    except OSError as exc:
+        _record_warning(f"unreadable path {p}: {exc}", warnings)
         return False
 
 
@@ -95,6 +113,7 @@ def _is_timemachine_volume(root: Path) -> bool:
             and (
                 "Backups of " in root.name
                 or (root / "backup_manifest.plist").exists()
+                or (root / "Backups.backupdb").exists()
                 or any(root.glob("*.previous"))
             )
         )
@@ -134,14 +153,13 @@ def _timemachine_mounted_map(vol_root: Path, mount_output: str | None = None) ->
     return dev, mounted
 
 
-def _timemachine_snapshot_mounts(vol_root: Path, mount_output: str | None = None) -> list[Path]:
-    """Return mounted /Volumes/.timemachine snapshot roots belonging specifically to vol_root."""
-    _dev, mounted = _timemachine_mounted_map(vol_root, mount_output=mount_output)
-    return [mp for mp in mounted.values() if str(mp).startswith("/Volumes/.timemachine/")]
-
-
-def _list_apfs_timemachine_snapshots(vol_root: Path) -> list[str]:
-    if sys.platform != "darwin":
+def _list_apfs_timemachine_snapshots(
+    vol_root: Path,
+    *,
+    is_hfs_backupdb: bool = False,
+    warnings: list[str] | None = None,
+) -> list[str]:
+    if sys.platform != "darwin" or is_hfs_backupdb:
         return []
     try:
         res = subprocess.run(
@@ -149,13 +167,23 @@ def _list_apfs_timemachine_snapshots(vol_root: Path) -> list[str]:
             capture_output=True,
             check=False,
         )
-    except OSError:
+    except OSError as exc:
+        _record_warning(f"failed to list APFS snapshots on {vol_root}: {exc}", warnings)
         return []
-    if res.returncode != 0 or not res.stdout:
+    if res.returncode != 0:
+        detail = (res.stderr or res.stdout or b"").decode("utf-8", errors="replace").strip() or f"exit {res.returncode}"
+        _record_warning(f"failed to list APFS snapshots on {vol_root}: {detail}", warnings)
+        return []
+    if not res.stdout:
+        _record_warning(f"empty APFS snapshot listing from diskutil for {vol_root}", warnings)
         return []
     try:
         pl = plistlib.loads(res.stdout)
-    except Exception:  # noqa: BLE001
+    except Exception as exc:  # noqa: BLE001
+        _record_warning(f"invalid APFS snapshot plist for {vol_root}: {exc}", warnings)
+        return []
+    if not isinstance(pl, dict):
+        _record_warning(f"unexpected APFS snapshot plist structure for {vol_root}", warnings)
         return []
     names: list[str] = []
     for item in pl.get("Snapshots") or []:
@@ -172,7 +200,10 @@ def _open_timemachine_snapshots(vol_root: Path, warnings: list[str] | None = Non
     _dev, mounted = _timemachine_mounted_map(vol_root)
     resolved_vol = vol_root.resolve()
     extra_roots: list[Path] = [mp for mp in mounted.values() if mp != resolved_vol]
-    all_snaps = _list_apfs_timemachine_snapshots(vol_root)
+    is_hfs = False
+    with contextlib.suppress(OSError):
+        is_hfs = (vol_root / "Backups.backupdb").is_dir()
+    all_snaps = _list_apfs_timemachine_snapshots(vol_root, is_hfs_backupdb=is_hfs, warnings=warnings)
     unmounted = [s for s in all_snaps if s not in mounted]
     if not unmounted:
         yield extra_roots, None
@@ -200,34 +231,72 @@ def _open_timemachine_snapshots(vol_root: Path, warnings: list[str] | None = Non
                 temp_mounts.append(mnt)
                 extra_roots.append(mnt)
             else:
+                with contextlib.suppress(OSError):
+                    mnt.rmdir()
                 _record_warning(f"unmounted snapshot {snap} on {vol_root} could not be mounted ({err})", warnings)
         yield extra_roots, tmp_parent
     finally:
         for mnt in reversed(temp_mounts):
-            um = subprocess.run(["umount", str(mnt)], capture_output=True, check=False)
+            um = subprocess.run(["umount", str(mnt)], capture_output=True, text=True, check=False)
             if um.returncode != 0:
-                subprocess.run(["diskutil", "unmount", "force", str(mnt)], capture_output=True, check=False)
-            try:
+                uf = subprocess.run(["diskutil", "unmount", "force", str(mnt)], capture_output=True, text=True, check=False)
+                if uf.returncode != 0:
+                    detail = (uf.stderr or uf.stdout or um.stderr or f"exit {uf.returncode}").strip()
+                    _record_warning(f"temporary snapshot mount {mnt} could not be unmounted ({detail})", warnings)
+                    continue
+            with contextlib.suppress(OSError):
                 mnt.rmdir()
-            except OSError:
-                pass
-        try:
+        with contextlib.suppress(OSError):
             tmp_parent.rmdir()
-        except OSError:
-            pass
+
+
+def _expand_home_pattern(base: Path, pattern: str, warnings: list[str] | None) -> list[Path]:
+    """Expand a HOME_PATTERNS entry using os.scandir so traversal errors are reported instead of swallowed."""
+    if not pattern:
+        return [base]
+    current = [base]
+    for part in pattern.split("/"):
+        nxt: list[Path] = []
+        for d in current:
+            if part == "*":
+                try:
+                    with os.scandir(d) as it:
+                        entries = sorted(it, key=lambda e: e.name)
+                except FileNotFoundError:
+                    continue
+                except OSError as exc:
+                    _record_warning(f"unreadable directory {d}: {exc}", warnings)
+                    continue
+                for entry in entries:
+                    try:
+                        if entry.is_dir():
+                            nxt.append(Path(entry.path))
+                    except OSError as exc:
+                        _record_warning(f"unreadable path {entry.path}: {exc}", warnings)
+            else:
+                cand = d / part
+                try:
+                    st = cand.stat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                except OSError as exc:
+                    _record_warning(f"unreadable path {cand}: {exc}", warnings)
+                    continue
+                if stat.S_ISDIR(st.st_mode):
+                    nxt.append(cand)
+        current = nxt
+    return current
 
 
 def _iter_homes(base: Path, warnings: list[str] | None = None) -> list[Path]:
-    """Expand HOME_PATTERNS relative to base while treating base itself literally (no glob metachar expansion)."""
+    """Expand HOME_PATTERNS relative to base literally while reporting directory-scanning errors."""
     homes: list[Path] = []
+    seen: set[Path] = set()
     for hp in HOME_PATTERNS:
-        if not hp:
-            homes.append(base)
-        else:
-            try:
-                homes.extend(base.glob(hp))
-            except PermissionError as exc:
-                _record_warning(f"permission denied: {base} ({exc})", warnings)
+        for h in _expand_home_pattern(base, hp, warnings):
+            if h not in seen:
+                seen.add(h)
+                homes.append(h)
     return homes
 
 
@@ -242,23 +311,16 @@ def _collect_slack_dirs(scan_roots: list[Path], direct: list[Path], warnings: li
     seen = set()
     for c in candidates:
         try:
-            if c.is_dir() and is_slack_dir(c):
+            if _dir_exists_raising(c) and is_slack_dir(c):
                 key = c.resolve()
                 if key not in seen:
                     seen.add(key)
                     found.append(c)
         except PermissionError as exc:
             _record_warning(f"permission denied: {c} ({exc}; grant Full Disk Access to your terminal)", warnings)
+        except OSError as exc:
+            _record_warning(f"unreadable path {c}: {exc}", warnings)
     return found
-
-
-def find_slack_dirs(root: Path) -> list[Path]:
-    root = root.expanduser()
-    direct = [root] if _safe_is_slack_dir(root) else []
-    scan_roots = [root]
-    if _is_timemachine_volume(root):
-        scan_roots.extend(_timemachine_snapshot_mounts(root))
-    return _collect_slack_dirs(scan_roots, direct)
 
 
 @contextlib.contextmanager
@@ -286,9 +348,16 @@ def open_slack_dirs(root: Path, warnings: list[str] | None = None):
 
 
 def snapshot_label(path: Path, blob: Path) -> str:
-    m = SNAP_RE.search(str(path))
-    if m:
-        return m.group(1)
+    """Use the deepest snapshot timestamp component in path so dated parent folders do not shadow snapshot names."""
+    for part in reversed(path.parts):
+        if SNAP_RE.fullmatch(part) or part.endswith((".backup", ".previous", ".local")):
+            m = SNAP_RE.search(part)
+            if m:
+                return m.group(1)
+    for part in reversed(path.parts):
+        m = SNAP_RE.search(part)
+        if m:
+            return m.group(1)
     return dt.datetime.fromtimestamp(blob.stat().st_mtime).strftime("%Y-%m-%d-%H%M%S") + " (live)"
 
 
@@ -301,7 +370,11 @@ def iter_blob_candidates(slack_dir: Path, warnings: list[str] | None = None):
     """Yield lightweight (mtime_ns, blob_num, rel_blob, blob_path) tuples for candidate Blink blobs."""
     idb = slack_dir / "IndexedDB"
     try:
-        blob_dirs = list(idb.glob("*slack.com*.indexeddb.blob"))
+        with os.scandir(idb) as it:
+            blob_dirs = sorted(
+                (Path(e.path) for e in it if "slack.com" in e.name and e.name.endswith(".indexeddb.blob") and e.is_dir()),
+                key=lambda p: p.name,
+            )
     except OSError as exc:
         _record_warning(f"unreadable IndexedDB directory {idb}: {exc}", warnings)
         return
@@ -325,6 +398,73 @@ def iter_blob_candidates(slack_dir: Path, warnings: list[str] | None = None):
 
 
 # ---------------------------------------------------------------- decoding
+def _snappy_decompress(src: bytes) -> bytes:
+    """Pure-Python raw Snappy block decompressor (used by Blink's ff 11 02 envelope)."""
+    n = len(src)
+    pos = 0
+    expected = 0
+    shift = 0
+    while True:
+        if pos >= n or shift >= 35:
+            raise ValueError("truncated or invalid Snappy length varint")
+        b = src[pos]
+        pos += 1
+        expected |= (b & 0x7F) << shift
+        if not (b & 0x80):
+            break
+        shift += 7
+
+    out = bytearray()
+    while pos < n:
+        tag = src[pos]
+        pos += 1
+        elem_type = tag & 0x03
+        if elem_type == 0:  # Literal
+            len_code = tag >> 2
+            if len_code < 60:
+                lit_len = len_code + 1
+            else:
+                extra = len_code - 59
+                if pos + extra > n:
+                    raise ValueError("truncated Snappy literal length")
+                lit_len = int.from_bytes(src[pos : pos + extra], "little") + 1
+                pos += extra
+            if pos + lit_len > n:
+                raise ValueError("truncated Snappy literal payload")
+            out.extend(src[pos : pos + lit_len])
+            pos += lit_len
+        else:
+            if elem_type == 1:
+                if pos + 1 > n:
+                    raise ValueError("truncated Snappy copy-1")
+                copy_len = ((tag >> 2) & 0x07) + 4
+                offset = ((tag & 0xE0) << 3) | src[pos]
+                pos += 1
+            elif elem_type == 2:
+                if pos + 2 > n:
+                    raise ValueError("truncated Snappy copy-2")
+                copy_len = (tag >> 2) + 1
+                offset = int.from_bytes(src[pos : pos + 2], "little")
+                pos += 2
+            else:
+                if pos + 4 > n:
+                    raise ValueError("truncated Snappy copy-4")
+                copy_len = (tag >> 2) + 1
+                offset = int.from_bytes(src[pos : pos + 4], "little")
+                pos += 4
+            if offset <= 0 or offset > len(out):
+                raise ValueError("invalid Snappy copy offset")
+            if offset >= copy_len:
+                start = len(out) - offset
+                out.extend(out[start : start + copy_len])
+            else:
+                for _ in range(copy_len):
+                    out.append(out[-offset])
+    if len(out) != expected:
+        raise ValueError(f"Snappy length mismatch: got {len(out)}, expected {expected}")
+    return bytes(out)
+
+
 def _plain(o):
     """Convert deserialized V8 values into JSON-safe Python values."""
     if isinstance(o, dict):
@@ -348,9 +488,7 @@ def decode_blob(data: bytes):
     from ccl_chromium_reader.serialization_formats import ccl_v8_value_deserializer as v8
 
     if data[:3] == b"\xff\x11\x02":  # Blink "requires processing" pseudo-version: snappy-compressed
-        import ccl_simplesnappy
-
-        data = ccl_simplesnappy.decompress(io.BytesIO(data[3:]))
+        data = _snappy_decompress(data[3:])
     if data[:1] != b"\xff":
         raise ValueError("not a Blink-serialized value")
     i = 2
@@ -431,7 +569,7 @@ def norm_message(m: dict, files_by_id: dict) -> dict | None:
 
 
 def norm_user(u: dict, labels: dict) -> dict:
-    p = u.get("profile") or {}
+    p = u.get("profile") if isinstance(u.get("profile"), dict) else {}
     fields = []
     for fid, fv in (p.get("fields") or {}).items():
         if isinstance(fv, dict) and _s(fv.get("value")):
@@ -453,6 +591,56 @@ def norm_user(u: dict, labels: dict) -> dict:
         "image": _s(p.get("image_72")),
         "fields": fields,
     }
+
+
+def _merge_user(prev: dict | None, raw_u: dict, labels: dict) -> dict:
+    """Merge a newer member record without discarding earlier profile fields omitted from stub records."""
+    inc = norm_user(raw_u, labels)
+    if not prev:
+        return inc
+    out = dict(prev)
+    out["id"] = inc["id"] or prev.get("id")
+    if "name" in raw_u:
+        out["name"] = inc["name"]
+    if "tz_label" in raw_u or "tz" in raw_u:
+        out["tz"] = inc["tz"]
+    if "deleted" in raw_u:
+        out["deleted"] = inc["deleted"]
+    if "is_bot" in raw_u:
+        out["is_bot"] = inc["is_bot"]
+    if "isExternal" in raw_u or "is_stranger" in raw_u:
+        out["is_external"] = inc["is_external"]
+
+    prof = raw_u.get("profile") if isinstance(raw_u.get("profile"), dict) else None
+    if prof is not None:
+        if "real_name" in prof or "real_name" in raw_u:
+            out["real_name"] = inc["real_name"]
+        for key, pkey in (
+            ("display_name", "display_name"),
+            ("title", "title"),
+            ("email", "email"),
+            ("phone", "phone"),
+            ("skype", "skype"),
+            ("pronouns", "pronouns"),
+            ("image", "image_72"),
+        ):
+            if pkey in prof:
+                out[key] = inc[key]
+        if "fields" in prof:
+            if prof["fields"] is None or prof["fields"] == {}:
+                out["fields"] = []
+            elif isinstance(prof["fields"], dict):
+                merged_fields = {f["label"]: f for f in (prev.get("fields") or [])}
+                for fid, fv in prof["fields"].items():
+                    lbl = labels.get(fid, fid)
+                    if isinstance(fv, dict) and _s(fv.get("value")):
+                        merged_fields[lbl] = {"label": lbl, "value": fv["value"], "alt": _s(fv.get("alt"))}
+                    else:
+                        merged_fields.pop(lbl, None)
+                out["fields"] = list(merged_fields.values())
+    elif "real_name" in raw_u and inc["real_name"]:
+        out["real_name"] = inc["real_name"]
+    return out
 
 
 def norm_channel(c: dict) -> dict:
@@ -482,7 +670,7 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
                 labels[f["id"]] = f.get("label") or f["id"]
     for uid, u in (state.get("members") or {}).items():
         if isinstance(u, dict) and u.get("id"):
-            archive["users"][uid] = norm_user(u, labels)
+            archive["users"][uid] = _merge_user(archive["users"].get(uid), u, labels)
     for bid, b in (state.get("bots") or {}).items():
         if isinstance(b, dict) and bid not in archive["users"]:
             archive["users"][bid] = {"id": bid, "name": _s(b.get("name")), "real_name": _s(b.get("name")), "is_bot": True, "fields": []}

@@ -77,37 +77,11 @@ def _ensure_decoder_modules():
     """Use real ccl_chromium_reader when installed; otherwise provide a minimal wire-compatible reader."""
     try:
         import ccl_chromium_reader.serialization_formats.ccl_blink_value_deserializer  # noqa: F401
-        import ccl_simplesnappy  # noqa: F401
 
         yield
         return
     except ImportError:
         pass
-
-    snappy_mod = types.ModuleType("ccl_simplesnappy")
-
-    def _decompress(buf):
-        raw = buf.read()
-        i = 0
-        shift = 0
-        expected = 0
-        while True:
-            b = raw[i]
-            i += 1
-            expected |= (b & 0x7F) << shift
-            if not (b & 0x80):
-                break
-            shift += 7
-        tag = raw[i]
-        i += 1
-        assert tag == (61 << 2), f"unexpected snappy tag {tag}"
-        lit_len = int.from_bytes(raw[i : i + 2], "little") + 1
-        i += 2
-        out = raw[i : i + lit_len]
-        assert len(out) == expected
-        return out
-
-    snappy_mod.decompress = _decompress  # type: ignore[attr-defined]
 
     v8_mod = types.ModuleType("ccl_chromium_reader.serialization_formats.ccl_v8_value_deserializer")
 
@@ -158,7 +132,6 @@ def _ensure_decoder_modules():
     pkg_root.serialization_formats = pkg_sf  # type: ignore[attr-defined]
 
     injected = {
-        "ccl_simplesnappy": snappy_mod,
         "ccl_chromium_reader": pkg_root,
         "ccl_chromium_reader.serialization_formats": pkg_sf,
         "ccl_chromium_reader.serialization_formats.ccl_blink_value_deserializer": blink_mod,
@@ -615,8 +588,16 @@ console.log(JSON.stringify({
                 "com.apple.TimeMachine.2026-12-01-000000.backup@/dev/disk5s1 on /Volumes/.timemachine/UUID-A/2026-12-01-000000.backup (apfs, read-only)",
                 "com.apple.TimeMachine.2026-12-01-000000.backup@/dev/disk9s2 on /Volumes/.timemachine/UUID-OTHER/2026-12-01-000000.backup (apfs, read-only)",
             ])
-            matched = cli._timemachine_snapshot_mounts(vol_a, mount_output=sample_mount)
-            self.assertEqual(matched, [Path("/Volumes/.timemachine/UUID-A/2026-12-01-000000.backup")])
+            dev, matched = cli._timemachine_mounted_map(vol_a, mount_output=sample_mount)
+            self.assertEqual(dev, "/dev/disk5s1")
+            self.assertEqual(
+                matched,
+                {
+                    "com.apple.TimeMachine.2026-12-01-000000.backup": Path(
+                        "/Volumes/.timemachine/UUID-A/2026-12-01-000000.backup"
+                    )
+                },
+            )
 
             plist_bytes = plistlib.dumps({
                 "Snapshots": [
@@ -649,8 +630,152 @@ console.log(JSON.stringify({
                 with cli._open_timemachine_snapshots(vol_a, warnings=tm_warnings) as (extra_roots, tmp_parent):
                     self.assertEqual(len(extra_roots), 2)
                     self.assertIsNotNone(tmp_parent)
+                    created_tmp_parent = tmp_parent
             self.assertEqual(len(unmounted_calls), 1)
             self.assertEqual(tm_warnings, [])
+            self.assertFalse(created_tmp_parent.exists())
+
+            fail_tmp_base = root / "tm-temp"
+            fail_tmp_base.mkdir()
+
+            def _failing_mount_run(cmd, *args, **kwargs):
+                if cmd == ["mount"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=sample_mount, stderr="")
+                if cmd[:3] == ["diskutil", "apfs", "listSnapshots"]:
+                    return subprocess.CompletedProcess(cmd, 0, stdout=plist_bytes, stderr=b"")
+                if cmd[0] == "mount_apfs":
+                    return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="mount denied")
+                return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="unexpected")
+
+            orig_mkdtemp = tempfile.mkdtemp
+            fail_warnings: list[str] = []
+            with mock.patch.object(cli.sys, "platform", "darwin"), mock.patch.object(
+                cli.subprocess, "run", side_effect=_failing_mount_run
+            ), mock.patch.object(
+                cli.tempfile, "mkdtemp", side_effect=lambda prefix="": orig_mkdtemp(prefix=prefix, dir=fail_tmp_base)
+            ):
+                with cli._open_timemachine_snapshots(vol_a, warnings=fail_warnings) as (extra_roots_fail, tmp_fail):
+                    self.assertEqual(len(extra_roots_fail), 1)
+                    self.assertIsNotNone(tmp_fail)
+            self.assertEqual(list(fail_tmp_base.iterdir()), [])
+            self.assertTrue(any("could not be mounted" in w for w in fail_warnings))
+
+            du_warnings: list[str] = []
+            with mock.patch.object(cli.sys, "platform", "darwin"), mock.patch.object(
+                cli.subprocess,
+                "run",
+                return_value=subprocess.CompletedProcess(["diskutil"], 1, stdout=b"", stderr=b"apfs error"),
+            ):
+                self.assertEqual(
+                    cli._list_apfs_timemachine_snapshots(vol_a, is_hfs_backupdb=True, warnings=du_warnings),
+                    [],
+                )
+                self.assertEqual(du_warnings, [])
+                self.assertEqual(
+                    cli._list_apfs_timemachine_snapshots(vol_a, is_hfs_backupdb=False, warnings=du_warnings),
+                    [],
+                )
+            self.assertEqual(len(du_warnings), 1)
+            self.assertIn("apfs error", du_warnings[0])
+
+    def test_dated_ancestors_sparse_user_merge_traversal_warnings_and_snappy(self):
+        snappy_payload = bytes([
+            12,
+            (3 << 2) | 0, *b"ABCD",
+            ((4 - 4) << 2) | 1, 4,
+            (0 << 2) | 0, *b"X",
+            ((3 - 1) << 2) | 2, 1, 0,
+        ])
+        self.assertEqual(cli._snappy_decompress(snappy_payload), b"ABCDABCDXXXX")
+        with self.assertRaises(ValueError):
+            cli._snappy_decompress(bytes([4, (0 << 2) | 1, 5]))
+
+        dated_blob = Path("/tmp/dummy")
+        p1 = Path("/Volumes/Backups-2024-01-01-000000/2026-12-01-000000.backup/Data/Users/user-2023-05-05-000000/Library/Application Support/Slack")
+        p2 = Path("/Volumes/Backups-2024-01-01-000000/2026-12-15-080000.backup/Data/Users/alice/Library/Application Support/Slack")
+        self.assertEqual(cli.snapshot_label(p1, dated_blob), "2026-12-01-000000")
+        self.assertEqual(cli.snapshot_label(p2, dated_blob), "2026-12-15-080000")
+
+        archive = {"generated_at": "2026-12-29T00:00:00", "sources": [], "teams": {}, "users": {}, "channels": {}, "messages": {}}
+        state1 = _sample_state("1700000000.000100", "hello", "alice@company.com")
+        state1["teams"]["T1"]["profile"]["fields"].append({"id": "Xf2", "label": "Team"})
+        state1["members"]["U1"]["profile"]["fields"]["Xf2"] = {"value": "Platform", "alt": ""}
+        cli.merge_state(archive, state1, "2026-12-01-000000", "/snap1")
+
+        cli.merge_state(
+            archive,
+            {"members": {"U1": {"id": "U1", "name": "alice2"}}, "messages": {}},
+            "2026-12-08-000000",
+            "/snap2",
+        )
+        cli.merge_state(
+            archive,
+            {"members": {"U1": {"id": "U1", "profile": {}}}, "messages": {}},
+            "2026-12-10-000000",
+            "/snap3",
+        )
+        u1 = archive["users"]["U1"]
+        self.assertEqual(u1["name"], "alice2")
+        self.assertEqual(u1["email"], "alice@company.com")
+        self.assertEqual(u1["phone"], "+1-555-0100")
+        self.assertIn("Staff Engineer", u1["title"])
+        self.assertEqual({f["label"]: f["value"] for f in u1["fields"]}, {"GitHub": "https://github.com/alice", "Team": "Platform"})
+
+        cli.merge_state(
+            archive,
+            {
+                "teams": state1["teams"],
+                "members": {
+                    "U1": {
+                        "id": "U1",
+                        "profile": {
+                            "title": "",
+                            "fields": {"Xf1": {"value": ""}},
+                        },
+                    }
+                },
+                "messages": {},
+            },
+            "2026-12-15-000000",
+            "/snap4",
+        )
+        u1_after = archive["users"]["U1"]
+        self.assertIsNone(u1_after["title"])
+        self.assertEqual(u1_after["email"], "alice@company.com")
+        self.assertEqual(u1_after["fields"], [{"label": "Team", "value": "Platform", "alt": None}])
+
+        with _ensure_decoder_modules(), tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp) / "Backups-2024-01-01-000000"
+            good_blob_dir = (
+                base
+                / "2026-12-15-080000.backup"
+                / "Users"
+                / "alice"
+                / "Library"
+                / "Application Support"
+                / "Slack"
+                / "IndexedDB"
+                / "https_app.slack.com_0.indexeddb.blob"
+                / "2"
+            )
+            good_blob_dir.mkdir(parents=True)
+            (good_blob_dir / "1").write_bytes(_build_snappy_blink_v8_blob("alice@example.com", "ok", small=True))
+            locked_home = base / "2026-12-15-080000.backup" / "Users" / "bob"
+            locked_home.mkdir(parents=True)
+            locked_users = base / "2026-12-01-000000.backup" / "Users"
+            locked_users.mkdir(parents=True)
+            os.chmod(locked_home, 0o000)
+            os.chmod(locked_users, 0o000)
+            try:
+                built = cli.build_archive([base])
+            finally:
+                os.chmod(locked_home, 0o700)
+                os.chmod(locked_users, 0o700)
+            self.assertEqual(built["sources"][0]["snapshot"], "2026-12-15-080000")
+            self.assertEqual(built["users"]["U1"]["email"], "alice@example.com")
+            if getattr(os, "geteuid", lambda: 1)() != 0:
+                self.assertTrue(any("bob" in w for w in built["warnings"]))
+                self.assertTrue(any("2026-12-01-000000.backup/Users" in w for w in built["warnings"]))
 
 
 if __name__ == "__main__":

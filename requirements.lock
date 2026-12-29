@@ -1,0 +1,7 @@
+# Exact pinned runtime dependency set (install with `pip install --no-deps -r requirements.lock && pip install --no-deps .`).
+# `ccl_chromium_reader` declares an unpinned git URL for `ccl_simplesnappy` in its own metadata, so `--no-deps` ensures
+# pip installs the exact pinned commit of every direct and transitive dependency.
+Brotli==1.2.1
+zstd==1.5.7.2
+ccl_simplesnappy @ git+https://github.com/cclgroupltd/ccl_simplesnappy.git@3d085230baa8c46cf2090ebba29bf6e8eab31087
+ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git@ba41fda2cb9332bf4d94fd96294b3e4b34f2d9ec

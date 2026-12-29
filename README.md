@@ -11,33 +11,39 @@ Everything runs **100% locally**:
 
 ## Quick Start
 
-### Run directly with [`uv`](https://docs.astral.sh/uv/) (no clone required)
-
-```bash
-# Scan a Time Machine backup or drive to see what Slack caches exist
-uvx --from git+https://github.com/astayleraz/slack-recovery \
-  slack-recovery scan "/Volumes/Backups of MyMac"
-
-# Extract, merge every snapshot found, export people.csv + offline viewer, and open it
-uvx --from git+https://github.com/astayleraz/slack-recovery \
-  slack-recovery run "/Volumes/Backups of MyMac" --out-dir ~/SlackSnapshot
-```
-
-### Or run from a local clone
+### Run with [`uv`](https://docs.astral.sh/uv/) (recommended, fully commit-locked via `uv.lock`)
 
 ```bash
 git clone https://github.com/astayleraz/slack-recovery.git
 cd slack-recovery
 
-uv run slack-recovery scan "/Volumes/Backups of MyMac"
-uv run slack-recovery run "/Volumes/Backups of MyMac" --out-dir ~/SlackSnapshot
+# Scan a Time Machine backup or drive to see what Slack caches exist
+uv run --locked slack-recovery scan "/Volumes/Backups of MyMac"
+
+# Extract, merge every snapshot found, export people.csv + offline viewer, and open it
+uv run --locked slack-recovery run "/Volumes/Backups of MyMac" --out-dir ~/SlackSnapshot
+```
+
+### Or install into a virtual environment with `pip` (pinned via `requirements.lock`)
+
+> `ccl_chromium_reader` declares an unpinned Git URL for its transitive `ccl_simplesnappy` dependency in upstream package metadata. Installing via `requirements.lock` with `--no-deps` (or running via `uv run --locked`) ensures every direct and transitive dependency is pinned to an audited commit:
+
+```bash
+git clone https://github.com/astayleraz/slack-recovery.git
+cd slack-recovery
+python3 -m venv .venv && source .venv/bin/activate
+python -m pip install --no-deps -r requirements.lock
+python -m pip install --no-deps .
+
+slack-recovery scan "/Volumes/Backups of MyMac"
+slack-recovery run "/Volumes/Backups of MyMac" --out-dir ~/SlackSnapshot
 ```
 
 You can also split extraction and rendering into separate steps:
 
 ```bash
-uv run slack-recovery extract "/Volumes/Backups of MyMac" -o archive.json
-uv run slack-recovery view archive.json -o slack-snapshot.html
+uv run --locked slack-recovery extract "/Volumes/Backups of MyMac" -o archive.json
+uv run --locked slack-recovery view archive.json -o slack-snapshot.html
 ```
 
 ---
