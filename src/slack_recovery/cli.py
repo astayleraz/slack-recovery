@@ -553,12 +553,9 @@ def blocks_text(blocks) -> str:
 _FILE_KEYS = ("id", "name", "title", "pretty_type", "permalink", "size")
 
 
-def _file_recency_ts(raw_f: dict) -> int:
-    for tk in ("updated", "timestamp"):
-        tv = raw_f.get(tk)
-        if isinstance(tv, int) and not isinstance(tv, bool) and tv > 0:
-            return tv
-    return 0
+def _file_updated_ts(raw_f: dict) -> int:
+    tv = raw_f.get("updated")
+    return tv if isinstance(tv, int) and not isinstance(tv, bool) and tv > 0 else 0
 
 
 def _merge_file_meta(prev_f: dict | None, raw_f: dict) -> dict:
@@ -703,10 +700,12 @@ def norm_channel(c: dict) -> dict:
 
 
 def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
-    """Update archive['files'] chronologically using monotonic recency watermarks and per-source provenance."""
+    """Update archive['files'] chronologically using file.updated watermarks and per-source provenance."""
     files_by_id: dict[str, dict] = archive.setdefault("files", {})
     ref_seen: dict[str, object] = archive.setdefault("_file_refs", {})
     max_fts_map: dict[str, int] = archive.setdefault("_file_max_fts", {})
+    superseded_map: dict[str, list[object]] = archive.setdefault("_file_superseded", {})
+    top_at_max_map: dict[str, bool] = archive.setdefault("_file_top_at_max", {})
 
     raw_top: dict[tuple[str, str], tuple[int, object]] = {}
     for fid, raw_f in (state.get("files") or {}).items():
@@ -717,7 +716,7 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
             continue
         files_by_id.setdefault(key, _merge_file_meta(None, {"id": key}))
         raw_with_id = {"id": key, **raw_f}
-        fts = _file_recency_ts(raw_f)
+        fts = _file_updated_ts(raw_f)
         for k in _FILE_KEYS:
             v = raw_with_id.get(k)
             valid = (isinstance(v, int) and not isinstance(v, bool)) if k == "size" else bool(_s(v))
@@ -726,10 +725,12 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
                 if prev_top is None or fts >= prev_top[0]:
                     raw_top[(key, k)] = (fts, v)
 
-    cands_by_fk: dict[tuple[str, str], list[tuple[bool, int, object, object, str]]] = {}
+    cands_by_fk: dict[tuple[str, str], list[tuple[bool, int, object, object]]] = {}
     for (fid, k), (fts, v) in raw_top.items():
         rkey = f"__top__\t\t{fid}\t{k}"
-        cands_by_fk.setdefault((fid, k), []).append((True, fts, v, ref_seen.get(rkey), rkey))
+        prev_ref = ref_seen.get(rkey)
+        ref_seen[rkey] = v
+        cands_by_fk.setdefault((fid, k), []).append((True, fts, v, prev_ref))
 
     inline_raw: list[tuple[float, str, str, dict]] = []
     for cid, msgs in (state.get("messages") or {}).items():
@@ -749,7 +750,7 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
 
     for _mts, cid, mts_str, f in sorted(inline_raw, key=lambda x: x[:3]):
         fid = f["id"]
-        fts = _file_recency_ts(f)
+        fts = _file_updated_ts(f)
         files_by_id.setdefault(fid, _merge_file_meta(None, {"id": fid}))
         for k in _FILE_KEYS:
             v = f.get(k)
@@ -757,58 +758,66 @@ def _reconcile_files(archive: dict, state: dict) -> dict[str, dict]:
             if not valid:
                 continue
             rkey = f"{cid}\t{mts_str}\t{fid}\t{k}"
-            cands_by_fk.setdefault((fid, k), []).append((False, fts, v, ref_seen.get(rkey), rkey))
+            prev_ref = ref_seen.get(rkey)
+            ref_seen[rkey] = v
+            cands_by_fk.setdefault((fid, k), []).append((False, fts, v, prev_ref))
 
     for (fid, k), raw_cands in cands_by_fk.items():
         fkey = f"{fid}\t{k}"
         cur_val = files_by_id[fid].get(k)
         prior_max = max_fts_map.get(fkey, 0)
+        sup = superseded_map.setdefault(fkey, [])
         snap_max = max([prior_max, *(c[1] for c in raw_cands if c[1] > 0)])
-        for c in raw_cands:
-            if c[3] is not None or (0 < c[1] < snap_max):
-                ref_seen[c[4]] = c[2]
         cands = [c for c in raw_cands if not (0 < c[1] < snap_max)]
         if not cands:
             continue
 
-        chosen: object | None = None
-        has_chosen = False
-        defer_uncorroborated_first_seen = False
+        chosen_cand: tuple[bool, int, object, object] | None = None
         if snap_max > prior_max:
             at_max = [c for c in cands if c[1] == snap_max]
             top_at_max = [c for c in at_max if c[0]]
             mut_at_max = [c for c in at_max if c[3] is not None and c[2] != c[3] and c[2] != cur_val]
-            pick = (top_at_max or mut_at_max or at_max)[0]
-            chosen = pick[2]
-            has_chosen = True
+            chosen_cand = (top_at_max or mut_at_max or at_max)[0]
         else:
             mutated = [c for c in cands if c[3] is not None and c[2] != c[3] and c[2] != cur_val]
             if mutated:
                 ts_mut = [c for c in mutated if snap_max > 0 and c[1] == snap_max]
                 top_mut = [c for c in mutated if c[0]]
-                chosen = (ts_mut or top_mut or mutated)[0][2]
-                has_chosen = True
+                chosen_cand = (ts_mut or top_mut or mutated)[0]
             else:
-                has_corroboration = cur_val is not None and any(c[2] == cur_val for c in cands)
-                if has_corroboration:
-                    defer_uncorroborated_first_seen = True
+                new_top = [c for c in cands if c[0] and c[3] is None and c[2] != cur_val and c[2] not in sup]
+                first_seen_ts_corroboration = snap_max > 0 and any(
+                    not c[0] and c[3] is None and c[1] == snap_max and c[2] == cur_val for c in cands
+                )
+                if new_top and not first_seen_ts_corroboration:
+                    chosen_cand = new_top[0]
                 else:
-                    first_seen = [
-                        c for c in cands if c[3] is None and c[2] != cur_val and (cur_val is None or c[0] or c[1] == 0)
-                    ]
-                    if first_seen:
-                        ts_fs = [c for c in first_seen if snap_max > 0 and c[1] == snap_max]
-                        top_fs = [c for c in first_seen if c[0]]
-                        chosen = (ts_fs or top_fs or first_seen)[0][2]
-                        has_chosen = True
+                    has_corroboration = cur_val is not None and any(c[2] == cur_val for c in cands)
+                    if not has_corroboration:
+                        cur_top_at_max = top_at_max_map.get(fkey, False)
+                        first_seen = [
+                            c
+                            for c in cands
+                            if not c[0]
+                            and c[3] is None
+                            and c[2] != cur_val
+                            and c[2] not in sup
+                            and (cur_val is None or c[1] == 0 or not cur_top_at_max)
+                        ]
+                        if first_seen:
+                            ts_fs = [c for c in first_seen if snap_max > 0 and c[1] == snap_max]
+                            chosen_cand = (ts_fs or first_seen)[0]
 
-        for c in cands:
-            if c[3] is None:
-                if not (defer_uncorroborated_first_seen and c[2] != cur_val):
-                    ref_seen[c[4]] = c[2]
-
-        if has_chosen:
-            files_by_id[fid][k] = chosen
+        if chosen_cand is not None:
+            chosen_val = chosen_cand[2]
+            if cur_val is not None and cur_val != chosen_val and cur_val not in sup:
+                sup.append(cur_val)
+            if chosen_val in sup:
+                sup.remove(chosen_val)
+            files_by_id[fid][k] = chosen_val
+            top_at_max_map[fkey] = bool(chosen_cand[0] and snap_max > 0 and chosen_cand[1] == snap_max)
+        elif any(c[0] and snap_max > 0 and c[1] == snap_max and c[2] == cur_val for c in cands):
+            top_at_max_map[fkey] = True
         if snap_max > prior_max:
             max_fts_map[fkey] = snap_max
 
@@ -868,7 +877,7 @@ def merge_state(archive: dict, state: dict, label: str, source: str) -> dict:
                         for k in _FILE_KEYS:
                             fv = files_by_id[raw_mf].get(k)
                             if fv is not None:
-                                ref_seen.setdefault(f"{cid}\t{nm['ts']}\t{raw_mf}\t{k}", fv)
+                                ref_seen[f"{cid}\t{nm['ts']}\t{raw_mf}\t{k}"] = fv
                 if nm:
                     added += nm["ts"] not in bucket
                     bucket[nm["ts"]] = nm
@@ -946,6 +955,8 @@ def build_archive(roots: list[Path]) -> dict:
 
     archive.pop("_file_refs", None)
     archive.pop("_file_max_fts", None)
+    archive.pop("_file_superseded", None)
+    archive.pop("_file_top_at_max", None)
     for cid in list(archive["messages"]):
         archive["messages"][cid] = sorted(archive["messages"][cid].values(), key=lambda m: float(m["ts"]))
         if not archive["messages"][cid]:

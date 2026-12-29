@@ -840,19 +840,41 @@ console.log(JSON.stringify({
             archive,
             {
                 "files": {"F8": {"id": "F8", "name": "f8-later-top.txt"}},
-                "messages": {"C1": {"1700000016.000100": {"ts": "1700000016.000100", "user": "U1", "text": "F8 inline@200", "files": [{"id": "F8", "name": "f8-cur.txt", "updated": 200}]}}},
+                "messages": {
+                    "C1": {
+                        "1700000016.000100": {"ts": "1700000016.000100", "user": "U1", "text": "F8 inline@200", "files": [{"id": "F8", "name": "f8-cur.txt", "updated": 200}]},
+                        "1700000017.000100": {"ts": "1700000017.000100", "user": "U1", "text": "F10@200", "files": [{"id": "F10", "name": "f10-cur.txt", "updated": 200}]},
+                        "1700000018.000100": {"ts": "1700000018.000100", "user": "U1", "text": "F11 creation-ts only", "files": [{"id": "F11", "name": "f11-old.txt", "timestamp": 100}]},
+                    }
+                },
             },
             "2026-12-12-000000",
             "/snap3c",
         )
-        self.assertEqual(archive["messages"]["C1"]["1700000016.000100"]["files"][0]["name"], "f8-cur.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000016.000100"]["files"][0]["name"], "f8-later-top.txt")
         cli.merge_state(
             archive,
-            {"files": {"F8": {"id": "F8", "name": "f8-later-top.txt"}}, "messages": {}},
+            {
+                "messages": {
+                    "C1": {
+                        "1700000017.000100": {"ts": "1700000017.000100", "user": "U1", "text": "F10@200", "files": [{"id": "F10", "name": "f10-cur.txt", "updated": 200}]},
+                        "1700000017.500000": {"ts": "1700000017.500000", "user": "U1", "text": "F10 rejected stale", "files": [{"id": "F10", "name": "f10-stale.txt"}]},
+                        "1700000018.500000": {"ts": "1700000018.500000", "user": "U1", "text": "F11 renamed same creation-ts", "files": [{"id": "F11", "name": "f11-new.txt", "timestamp": 100}]},
+                    }
+                }
+            },
             "2026-12-13-000000",
             "/snap3d",
         )
-        self.assertEqual(archive["messages"]["C1"]["1700000016.000100"]["files"][0]["name"], "f8-later-top.txt")
+        cli.merge_state(
+            archive,
+            {"messages": {"C1": {"1700000017.500000": {"ts": "1700000017.500000", "user": "U1", "text": "F10 rejected stale alone", "files": [{"id": "F10", "name": "f10-stale.txt"}]}}}},
+            "2026-12-14-000000",
+            "/snap3e",
+        )
+        self.assertEqual(archive["messages"]["C1"]["1700000017.000100"]["files"][0]["name"], "f10-cur.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000017.500000"]["files"][0]["name"], "f10-cur.txt")
+        self.assertEqual(archive["messages"]["C1"]["1700000018.000100"]["files"][0]["name"], "f11-new.txt")
         self.assertEqual(archive["messages"]["C1"]["1700000007.500000"]["files"][0]["name"], "f7-cur.txt")
         u1 = archive["users"]["U1"]
         self.assertEqual(u1["name"], "alice2")
