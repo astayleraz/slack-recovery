@@ -122,4 +122,4 @@ python3 -m unittest discover -s tests -v
 
 Released under the permissive **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`).
 
-Runtime dependencies ([`cclgroupltd/ccl_chromium_reader`](https://github.com/cclgroupltd/ccl_chromium_reader) and [`cclgroupltd/ccl_simplesnappy`](https://github.com/cclgroupltd/ccl_simplesnappy)) are also MIT-licensed.
+All direct and transitive runtime dependencies are permissively licensed: [`cclgroupltd/ccl_chromium_reader`](https://github.com/cclgroupltd/ccl_chromium_reader) (MIT), [`cclgroupltd/ccl_simplesnappy`](https://github.com/cclgroupltd/ccl_simplesnappy) (MIT), [`Brotli`](https://pypi.org/project/Brotli/) (MIT), and [`zstd`](https://pypi.org/project/zstd/) (BSD-2-Clause).
