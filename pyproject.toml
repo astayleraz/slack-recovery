@@ -1,0 +1,62 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "slack-recovery"
+version = "0.1.0"
+description = "Recover cached Slack messages, DMs, and member contact directories from local drives or Time Machine backups into a self-contained offline viewer."
+readme = "README.md"
+license = "MIT"
+license-files = ["LICENSE"]
+requires-python = ">=3.10"
+authors = [
+  { name = "Andrew Tayler" }
+]
+keywords = ["slack", "recovery", "backup", "time-machine", "indexeddb", "forensics", "offline-viewer"]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "Intended Audience :: End Users/Desktop",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3 :: Only",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Communications :: Chat",
+  "Topic :: System :: Archiving :: Backup",
+  "Topic :: System :: Recovery Tools",
+]
+dependencies = [
+  "ccl_chromium_reader @ git+https://github.com/cclgroupltd/ccl_chromium_reader.git@ba41fda2cb9332bf4d94fd96294b3e4b34f2d9ec",
+]
+
+# ccl_chromium_reader declares an unpinned git URL for ccl_simplesnappy; pin it via uv overrides
+# (putting a second direct URL in [project].dependencies triggers pip ResolutionImpossible).
+[tool.uv]
+override-dependencies = [
+  "ccl_simplesnappy @ git+https://github.com/cclgroupltd/ccl_simplesnappy.git@3d085230baa8c46cf2090ebba29bf6e8eab31087",
+]
+
+[project.urls]
+Homepage = "https://github.com/astayleraz/slack-recovery"
+Repository = "https://github.com/astayleraz/slack-recovery"
+Issues = "https://github.com/astayleraz/slack-recovery/issues"
+
+[project.scripts]
+slack-recovery = "slack_recovery.cli:main"
+slack-snapshot = "slack_recovery.cli:main"
+
+[tool.setuptools]
+package-dir = {"" = "src"}
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+slack_recovery = ["viewer.html"]

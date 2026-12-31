@@ -1,0 +1,315 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src data:;">
+<title>Slack Snapshot</title>
+<style>
+:root{--bg:#fff;--fg:#1d1c1d;--muted:#616061;--side:#3f0e40;--side-fg:#e8dde8;--side-active:#1164a3;--line:#e8e8e8;--hl:#fff6d6;--link:#1264a3;--code:#f6f6f6;--chip:#eef4fb}
+@media (prefers-color-scheme:dark){:root{--bg:#1a1d21;--fg:#d1d2d3;--muted:#9a9b9c;--side:#19171d;--side-fg:#cfc3cf;--line:#2c2d30;--hl:#3a3420;--link:#4ea3f1;--code:#222529;--chip:#1f2a36}}
+*{box-sizing:border-box}html,body{margin:0;height:100%;font:15px/1.46 -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg)}
+#app{display:grid;grid-template-columns:280px 1fr;height:100vh}
+aside{background:var(--side);color:var(--side-fg);display:flex;flex-direction:column;min-height:0}
+aside header{padding:14px 16px 8px;border-bottom:1px solid #ffffff22}
+aside h1{font-size:18px;margin:0;color:#fff}aside .sub{font-size:12px;opacity:.75}
+.tabs{display:flex;gap:6px;padding:8px 12px}.tabs button{flex:1;background:#ffffff14;color:inherit;border:0;border-radius:6px;padding:6px;cursor:pointer;font:inherit;font-size:13px}.tabs button.on{background:var(--side-active);color:#fff}
+#q{margin:4px 12px 8px;padding:7px 10px;border-radius:6px;border:0;font:inherit;font-size:14px;background:#ffffff1f;color:#fff}#q::placeholder{color:#ffffffa0}
+nav{overflow:auto;flex:1;padding-bottom:20px}nav h3{font-size:12px;text-transform:uppercase;letter-spacing:.04em;opacity:.7;margin:14px 16px 4px}
+nav a{display:flex;justify-content:space-between;padding:3px 16px;color:inherit;text-decoration:none;font-size:14px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;cursor:pointer}
+nav a:hover{background:#ffffff14}nav a.on{background:var(--side-active);color:#fff}nav a .n{opacity:.6;font-size:12px;margin-left:8px}
+main{display:flex;flex-direction:column;min-height:0;min-width:0}
+main>header{padding:12px 20px;border-bottom:1px solid var(--line)}main>header h2{margin:0;font-size:18px}main>header .topic{color:var(--muted);font-size:13px}
+#body{overflow:auto;flex:1;padding:8px 0 40px}
+.day{display:flex;align-items:center;margin:16px 20px 4px;color:var(--muted);font-size:13px;font-weight:600}.day:before,.day:after{content:"";flex:1;border-top:1px solid var(--line);margin:0 10px}
+.msg{display:grid;grid-template-columns:40px 1fr;gap:10px;padding:6px 20px}.msg:hover{background:#8881}.msg.hl{background:var(--hl)}
+.av{width:36px;height:36px;border-radius:6px;display:grid;place-items:center;color:#fff;font-weight:700;font-size:14px}
+.who{font-weight:700;cursor:pointer}.who:hover{text-decoration:underline}.time{color:var(--muted);font-size:12px;margin-left:6px}
+.text{white-space:pre-wrap;word-wrap:break-word}.text a{color:var(--link)}.mention{background:var(--chip);color:var(--link);border-radius:3px;padding:0 2px;cursor:pointer}
+code{background:var(--code);border:1px solid var(--line);border-radius:3px;padding:0 3px;font-size:13px}pre{background:var(--code);border:1px solid var(--line);border-radius:4px;padding:8px;white-space:pre-wrap;font-size:13px;margin:4px 0}
+.att{border-left:4px solid var(--line);padding:2px 10px;margin-top:4px;color:var(--muted);font-size:14px;white-space:pre-wrap}
+.file{display:inline-block;border:1px solid var(--line);border-radius:6px;padding:4px 8px;margin:4px 6px 0 0;font-size:13px}
+.thr{color:var(--link);font-size:13px;cursor:pointer;margin-top:2px}.replies{border-left:2px solid var(--line);margin:4px 0 0 0}.replies .msg{padding-left:12px}
+.meta{color:var(--muted);font-size:12px}.empty{color:var(--muted);padding:40px;text-align:center}
+.people{display:grid;grid-template-columns:repeat(auto-fill,minmax(300px,1fr));gap:12px;padding:16px 20px}
+.card{border:1px solid var(--line);border-radius:8px;padding:12px;display:grid;grid-template-columns:44px 1fr;gap:10px}.card .av{width:44px;height:44px}
+.card h4{margin:0;font-size:15px}.kv{font-size:13px;color:var(--muted)}.kv a{color:var(--link)}.kv b{color:var(--fg);font-weight:600}
+.filters{padding:8px 20px;border-bottom:1px solid var(--line);font-size:13px;color:var(--muted);display:flex;gap:16px;align-items:center}
+dialog{border:0;border-radius:10px;padding:0;max-width:520px;width:90vw;background:var(--bg);color:var(--fg);box-shadow:0 10px 40px #0006}dialog::backdrop{background:#0007}
+dialog .in{padding:20px}dialog table{border-collapse:collapse;width:100%;font-size:14px}dialog td{padding:4px 6px;border-top:1px solid var(--line);vertical-align:top}dialog td:first-child{color:var(--muted);width:35%}
+.btn{border:1px solid var(--line);background:transparent;color:var(--fg);border-radius:6px;padding:4px 10px;cursor:pointer;font:inherit;font-size:13px}
+mark{background:#ffd54a;color:#000;border-radius:2px}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <header><h1 id="ws">Slack Snapshot</h1><div class="sub" id="wsSub"></div></header>
+    <div class="tabs"><button id="tConv" class="on">Conversations</button><button id="tPeople">People</button></div>
+    <input id="q" type="search" placeholder="Search messages…" autocomplete="off">
+    <nav id="nav"></nav>
+  </aside>
+  <main><header id="hdr"></header><div id="body"></div></main>
+</div>
+<dialog id="dlg"><div class="in" id="dlgIn"></div></dialog>
+<script id="data" type="application/json">/*__ARCHIVE__*/null</script>
+<script>
+"use strict";
+const A = JSON.parse(document.getElementById("data").textContent) || {users:{},channels:{},messages:{},teams:{},sources:[]};
+const $ = s => document.querySelector(s);
+const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
+const unent = s => String(s ?? "")
+  .replace(/&lt;/g, "<")
+  .replace(/&gt;/g, ">")
+  .replace(/&quot;/g, '"')
+  .replace(/&#39;/g, "'")
+  .replace(/&#(\d+);/g, (m, n) => { const cp = +n; return cp > 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : m; })
+  .replace(/&amp;/g, "&");
+const safeHref = u => /^(https?:\/\/|mailto:|tel:)/i.test(String(u || "")) ? String(u) : "";
+const U = A.users, C = A.channels, M = A.messages;
+const byName = {}; for (const u of Object.values(U)) if (u.name) byName[u.name] = u;
+const uname = id => { const u = U[id]; return u ? (u.display_name || u.real_name || u.name || id) : id; };
+const COLORS = ["#e01e5a","#2eb67d","#ecb22e","#36c5f0","#9b59b6","#e67e22","#1abc9c","#3f51b5","#c0392b","#16a085"];
+const color = id => COLORS[[...String(id)].reduce((a, c) => a + c.charCodeAt(0), 0) % COLORS.length];
+const initials = n => (String(n||"?").match(/\b\w/g) || ["?"]).slice(0, 2).join("").toUpperCase();
+const av = (id, name) => `<div class="av" style="background:${color(id)}">${esc(initials(name))}</div>`;
+const fmtDay = ts => new Date(ts * 1000).toLocaleDateString(undefined, {weekday:"long", year:"numeric", month:"long", day:"numeric"});
+const fmtTime = ts => new Date(ts * 1000).toLocaleTimeString(undefined, {hour:"numeric", minute:"2-digit"});
+const fmtDate = ts => new Date(ts * 1000).toLocaleDateString(undefined, {year:"numeric", month:"short", day:"numeric"});
+
+function chanTitle(c) {
+  if (!c) return "?";
+  if (c.kind === "dm") return uname(c.dm_user) || c.name;
+  if (c.kind === "group_dm") {
+    const names = (c.name || "").replace(/^mpdm-/, "").replace(/-\d+$/, "").split("--");
+    return names.map(n => byName[n] ? uname(byName[n].id) : n).join(", ");
+  }
+  return "#" + c.name;
+}
+
+function highlightHTML(html, hlq) {
+  if (!hlq) return html;
+  const re = new RegExp(String(hlq).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+  return html.split(/(<[^>]+>)/g).map((seg, idx) => {
+    if (idx % 2 === 1 || !seg) return seg;
+    const plain = unent(seg);
+    let pos = 0, m, out = "";
+    re.lastIndex = 0;
+    while ((m = re.exec(plain))) {
+      if (!m[0]) break;
+      out += esc(plain.slice(pos, m.index)) + "<mark>" + esc(m[0]) + "</mark>";
+      pos = m.index + m[0].length;
+    }
+    return pos ? out + esc(plain.slice(pos)) : seg;
+  }).join("");
+}
+
+// Slack mrkdwn -> safe HTML. Splits code blocks/spans first, then parses valid Slack <...> tokens and escapes raw < or >.
+function mrkdwn(t, hlq) {
+  if (!t) return "";
+  const escText = s => String(s)
+    .replace(/\u0000/g, "")
+    .replace(/&(?!amp;|lt;|gt;|quot;|#39;|#\d+;)/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+  const fmtNonCode = chunk => {
+    const parts = []; let last = 0, m;
+    const tokRe = /<((?:[@#!]|[a-z][a-z0-9+.-]*:)[^<>\n]*)>/gi;
+    const inline = s => highlightHTML(
+      escText(s)
+        .replace(/(^|[\s(])\*([^*\n]+)\*(?=[\s).,!?:;]|$)/g, "$1<b>$2</b>")
+        .replace(/(^|[\s(])_([^_\n]+)_(?=[\s).,!?:;]|$)/g, "$1<i>$2</i>")
+        .replace(/(^|[\s(])~([^~\n]+)~(?=[\s).,!?:;]|$)/g, "$1<s>$2</s>")
+        .replace(/^&gt; ?(.*)$/gm, '<span class="att">$1</span>'),
+      hlq
+    );
+    while ((m = tokRe.exec(chunk))) {
+      parts.push(inline(chunk.slice(last, m.index)));
+      const [target, label] = m[1].split("|");
+      const rawUrl = unent(target);
+      const href = safeHref(rawUrl);
+      if (target[0] === "@") parts.push(`<span class="mention" data-user="${esc(target.slice(1))}">@${highlightHTML(esc(unent(label || uname(target.slice(1)))), hlq)}</span>`);
+      else if (target[0] === "#") parts.push(`<span class="mention" data-chan="${esc(target.slice(1))}">#${highlightHTML(esc(unent(label || (C[target.slice(1)] || {}).name || target.slice(1))), hlq)}</span>`);
+      else if (target[0] === "!") parts.push(`<span class="mention">@${esc((label || target.slice(1)).replace(/^subteam\^\w+/, "group"))}</span>`);
+      else if (href) parts.push(`<a href="${esc(href)}" target="_blank" rel="noopener noreferrer">${label ? inline(label) : highlightHTML(esc(href), hlq)}</a>`);
+      else parts.push(highlightHTML(esc(unent(m[0])), hlq));
+      last = tokRe.lastIndex;
+    }
+    parts.push(inline(chunk.slice(last)));
+    return parts.join("");
+  };
+  const out = []; let pos = 0, cm;
+  const codeRe = /```([\s\S]*?)```|`([^`\n]+)`/g;
+  while ((cm = codeRe.exec(t))) {
+    out.push(fmtNonCode(t.slice(pos, cm.index)));
+    if (cm[1] !== undefined) out.push(`<pre>${highlightHTML(escText(cm[1]), hlq)}</pre>`);
+    else out.push(`<code>${highlightHTML(escText(cm[2]), hlq)}</code>`);
+    pos = codeRe.lastIndex;
+  }
+  out.push(fmtNonCode(t.slice(pos)));
+  return out.join("");
+}
+
+function msgHTML(m, cid, hlq, isReply) {
+  const name = m.user ? uname(m.user) : (m.username || "unknown");
+  const files = (m.files || []).map(f => `<span class="file">📎 ${esc(f.title || f.name || f.id)}${f.pretty_type ? ` <span class="meta">${esc(f.pretty_type)}</span>` : ""}</span>`).join("");
+  const atts = (m.attachments || []).map(a => {
+    const link = safeHref(a.title_link);
+    const title = a.title ? (link ? `<a href="${esc(link)}" target="_blank" rel="noopener noreferrer">${highlightHTML(esc(unent(a.title)), hlq)}</a>` : `<b>${highlightHTML(esc(unent(a.title)), hlq)}</b>`) + "\n" : "";
+    return `<div class="att">${a.author_name ? `<b>${esc(a.author_name)}</b>\n` : ""}${title}${mrkdwn(a.text || a.fallback || "", hlq)}</div>`;
+  }).join("");
+  const replies = !isReply && threads[cid] && threads[cid][m.ts] ? threads[cid][m.ts] : [];
+  const thr = !isReply && (m.reply_count || replies.length)
+    ? `<div class="thr" data-thread="${esc(m.ts)}">💬 ${m.reply_count || replies.length} repl${(m.reply_count || replies.length) === 1 ? "y" : "ies"}${replies.length < (m.reply_count || 0) ? ` · ${replies.length} cached` : ""}</div><div class="replies" id="r-${esc(cid)}-${esc(m.ts).replace(".", "_")}" hidden></div>` : "";
+  return `<div class="msg" id="m-${esc(cid)}-${esc(m.ts).replace(".", "_")}">${av(m.user || name, name)}<div>
+    <span class="who" data-user="${esc(m.user || "")}">${esc(name)}</span><span class="time" title="${esc(new Date(m.ts * 1000).toString())}">${fmtTime(m.ts)}${isReply ? "" : ""}</span>${m.edited ? '<span class="meta"> (edited)</span>' : ""}
+    <div class="text">${mrkdwn(m.text, hlq)}</div>${files}${atts}${thr}</div></div>`;
+}
+
+// Index threads: replies grouped under parent ts per channel.
+const threads = {};
+for (const [cid, msgs] of Object.entries(M)) {
+  const t = threads[cid] = {};
+  const parents = new Set(msgs.filter(m => !m.thread_ts || m.thread_ts === m.ts).map(m => m.ts));
+  for (const m of msgs) if (m.thread_ts && m.thread_ts !== m.ts && parents.has(m.thread_ts)) (t[m.thread_ts] ||= []).push(m);
+}
+const convs = Object.keys(M).map(cid => ({cid, c: C[cid] || {id: cid, name: cid, kind: "channel"}, n: M[cid].length, last: M[cid].reduce((mx, m) => (+m.ts > mx ? +m.ts : mx), -Infinity)}))
+  .sort((a, b) => b.last - a.last);
+
+let mode = "conv", current = null, searching = false;
+function syncModeUI() {
+  $("#tConv").classList.toggle("on", mode === "conv");
+  $("#tPeople").classList.toggle("on", mode === "people");
+  $("#q").placeholder = mode === "people" ? "Search people, titles, emails…" : "Search messages…";
+}
+
+function renderNav() {
+  const q = $("#q").value.trim().toLowerCase();
+  if (mode === "people") { $("#nav").innerHTML = ""; renderPeople(q); return; }
+  const groups = [["Channels", x => x.c.kind === "channel" || x.c.kind === "private"], ["Direct messages", x => x.c.kind === "dm"], ["Group messages", x => x.c.kind === "group_dm"]];
+  $("#nav").innerHTML = groups.map(([label, f]) => {
+    const items = convs.filter(f); if (!items.length) return "";
+    return `<h3>${label}</h3>` + items.map(x => `<a data-cid="${esc(x.cid)}" class="${x.cid === current ? "on" : ""}" title="${esc(chanTitle(x.c))}"><span>${x.c.kind === "private" ? "🔒 " : ""}${esc(chanTitle(x.c))}</span><span class="n">${x.n}</span></a>`).join("");
+  }).join("");
+  if (q) { searching = true; renderSearch(q); }
+  else if (searching) { searching = false; if (current) renderConvBody(current); else { $("#hdr").innerHTML = ""; $("#body").innerHTML = `<div class="empty">Pick a conversation, or search.</div>`; } }
+}
+
+function renderConvBody(cid, focusTs) {
+  const c = C[cid] || {name: cid}; const msgs = M[cid] || [];
+  $("#hdr").innerHTML = `<h2>${esc(chanTitle(c))}</h2><div class="topic">${esc(c.topic || c.purpose || "")} <span class="meta">· ${msgs.length} cached message(s) · ${msgs.length ? fmtDate(msgs[0].ts) + " – " + fmtDate(msgs[msgs.length - 1].ts) : ""}</span></div>`;
+  let html = "", lastDay = "";
+  const top = msgs.filter(m => !(m.thread_ts && m.thread_ts !== m.ts && threads[cid][m.thread_ts]));
+  for (const m of top) {
+    const d = fmtDay(m.ts); if (d !== lastDay) { html += `<div class="day">${esc(d)}</div>`; lastDay = d; }
+    html += msgHTML(m, cid, null, false);
+  }
+  $("#body").innerHTML = html || `<div class="empty">No cached messages.</div>`;
+  if (focusTs) {
+    const parentTs = (msgs.find(m => m.ts === focusTs) || {}).thread_ts;
+    if (parentTs && parentTs !== focusTs) toggleThread(cid, parentTs, true);
+    const el = document.getElementById(`m-${cid}-${focusTs.replace(".", "_")}`);
+    if (el) { el.classList.add("hl"); el.scrollIntoView({block: "center"}); }
+  } else $("#body").scrollTop = $("#body").scrollHeight;
+}
+
+function openConv(cid, focusTs) {
+  current = cid; mode = "conv"; searching = false; $("#q").value = ""; syncModeUI(); renderNav();
+  renderConvBody(cid, focusTs);
+}
+
+function toggleThread(cid, ts, forceOpen) {
+  const box = document.getElementById(`r-${cid}-${ts.replace(".", "_")}`); if (!box) return;
+  if (!box.innerHTML) box.innerHTML = (threads[cid][ts] || []).map(r => msgHTML(r, cid, null, true)).join("") || `<div class="meta" style="padding:4px 12px">Replies were not cached.</div>`;
+  box.hidden = forceOpen ? false : !box.hidden;
+}
+
+function renderSearch(q) {
+  const hits = [];
+  for (const [cid, msgs] of Object.entries(M)) for (const m of msgs) {
+    const hay = unent(
+      m.text + " " +
+      (m.attachments || []).map(a => (a.title || "") + " " + (a.text || a.fallback || "")).join(" ") + " " +
+      uname(m.user) + " " +
+      (m.files || []).map(f => f.name || f.title || "").join(" ")
+    ).toLowerCase();
+    if (hay.includes(q)) hits.push([cid, m]);
+  }
+  hits.sort((a, b) => b[1].ts - a[1].ts);
+  $("#hdr").innerHTML = `<h2>Search: “${esc(q)}”</h2><div class="topic">${hits.length} message(s)${hits.length > 500 ? " · showing newest 500" : ""}</div>`;
+  $("#body").innerHTML = hits.slice(0, 500).map(([cid, m]) => `<div class="meta" style="padding:8px 20px 0;cursor:pointer" data-jump="${esc(cid)}|${esc(m.ts)}">${esc(chanTitle(C[cid]))} · ${fmtDate(m.ts)}</div>` + msgHTML(m, cid, q, true)).join("") || `<div class="empty">No matches.</div>`;
+}
+
+function renderPeople(q) {
+  const showAll = $("#pAll") ? $("#pAll").checked : false;
+  const people = Object.values(U).filter(u => u && !u.is_bot && (u.real_name || u.display_name || u.name || u.email || u.phone) && (showAll || !u.deleted))
+    .filter(u => !q || [u.real_name, u.display_name, u.name, u.title, u.email, u.phone, ...(u.fields || []).map(f => f.value)].join(" ").toLowerCase().includes(q))
+    .sort((a, b) => (a.real_name || a.name || "").localeCompare(b.real_name || b.name || ""));
+  $("#hdr").innerHTML = `<h2>People</h2><div class="topic">${people.length} shown · contact details as cached by Slack at the time of the snapshot</div>`;
+  $("#body").innerHTML = `<div class="filters"><label><input type="checkbox" id="pAll" ${showAll ? "checked" : ""}> include deactivated accounts</label></div><div class="people">` + people.map(u => `
+    <div class="card">${av(u.id, u.real_name || u.name)}<div><h4 class="who" data-user="${esc(u.id)}">${esc(u.real_name || u.name)}${u.deleted ? ' <span class="meta">(deactivated)</span>' : ""}</h4>
+    <div class="kv">${esc(u.title || "")}</div>
+    ${u.email ? `<div class="kv">✉️ <a href="mailto:${esc(u.email)}">${esc(u.email)}</a></div>` : ""}
+    ${u.phone ? `<div class="kv">📞 <a href="tel:${esc(u.phone)}">${esc(u.phone)}</a></div>` : ""}
+    ${u.tz ? `<div class="kv">🕒 ${esc(u.tz)}</div>` : ""}</div></div>`).join("") + `</div>`;
+  $("#pAll").onchange = () => renderPeople($("#q").value.trim().toLowerCase());
+}
+
+function showUser(id) {
+  const u = U[id]; if (!u) return;
+  const rows = [
+    ["Display name", u.display_name && esc(u.display_name)],
+    ["Username", u.name && esc("@" + u.name)],
+    ["Title", u.title && esc(u.title)],
+    ["Email", u.email && `<a href="mailto:${esc(u.email)}">${esc(u.email)}</a>`],
+    ["Phone", u.phone && `<a href="tel:${esc(u.phone)}">${esc(u.phone)}</a>`],
+    ["Skype", u.skype && esc(u.skype)],
+    ["Pronouns", u.pronouns && esc(u.pronouns)],
+    ["Time zone", u.tz && esc(u.tz)],
+  ].concat((u.fields || []).map(f => [
+    f.label,
+    /^https?:\/\//i.test(f.value || "")
+      ? `<a href="${esc(f.value)}" target="_blank" rel="noopener noreferrer">${esc(f.alt || f.value)}</a>`
+      : esc(f.value || ""),
+  ])).filter(r => r[1]);
+  const dm = convs.find(x => x.c.kind === "dm" && x.c.dm_user === id);
+  const nmsg = Object.values(M).reduce((a, ms) => a + ms.filter(m => m.user === id).length, 0);
+  $("#dlgIn").innerHTML = `<div style="display:flex;gap:12px;align-items:center;margin-bottom:12px">${av(u.id, u.real_name || u.name)}<div><h3 style="margin:0">${esc(u.real_name || u.name)}</h3><div class="meta">${u.deleted ? "Deactivated · " : ""}${nmsg} cached message(s)</div></div></div>
+    <table>${rows.map(([k, html]) => `<tr><td>${esc(k)}</td><td>${html}</td></tr>`).join("")}</table>
+    <div style="margin-top:14px;display:flex;gap:8px;justify-content:flex-end">${u.email ? `<button class="btn" id="cp">Copy email</button>` : ""}${dm ? `<button class="btn" id="odm">Open DM</button>` : ""}<button class="btn" id="cl">Close</button></div>`;
+  $("#dlg").showModal();
+  $("#cl").onclick = () => $("#dlg").close();
+  if ($("#cp")) $("#cp").onclick = () => navigator.clipboard.writeText(u.email).then(() => $("#cp").textContent = "Copied ✓");
+  if ($("#odm")) $("#odm").onclick = () => { $("#dlg").close(); openConv(dm.cid); };
+}
+
+document.addEventListener("click", e => {
+  const t = e.target.closest("[data-cid],[data-user],[data-chan],[data-thread],[data-jump]"); if (!t) return;
+  if (t.dataset.cid) openConv(t.dataset.cid);
+  else if (t.dataset.user) showUser(t.dataset.user);
+  else if (t.dataset.chan && M[t.dataset.chan]) openConv(t.dataset.chan);
+  else if (t.dataset.thread) toggleThread(current, t.dataset.thread);
+  else if (t.dataset.jump) { const [cid, ts] = t.dataset.jump.split("|"); openConv(cid, ts); }
+});
+$("#dlg").addEventListener("click", e => { if (e.target === $("#dlg")) $("#dlg").close(); });
+let timer; $("#q").addEventListener("input", () => { clearTimeout(timer); timer = setTimeout(renderNav, 150); });
+const setMode = m => {
+  mode = m; searching = false; $("#q").value = ""; syncModeUI();
+  if (m === "conv") {
+    renderNav();
+    if (current) renderConvBody(current);
+    else { $("#hdr").innerHTML = ""; $("#body").innerHTML = `<div class="empty">Pick a conversation, or search.</div>`; }
+  } else renderNav();
+};
+$("#tConv").onclick = () => setMode("conv"); $("#tPeople").onclick = () => setMode("people");
+
+const team = Object.values(A.teams)[0];
+$("#ws").textContent = team ? team.name : "Slack Snapshot";
+const total = convs.reduce((a, x) => a + x.n, 0);
+$("#wsSub").textContent = `${total} messages · ${Object.keys(U).length} people · ${A.sources.length} snapshot(s): ${A.sources.map(s => s.snapshot.slice(0, 10)).join(", ")}`;
+renderNav();
+if (convs.length) openConv(convs[0].cid); else $("#body").innerHTML = `<div class="empty">No messages in this archive.</div>`;
+</script>
+</body>
+</html>

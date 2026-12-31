@@ -16,3 +16,5 @@ slack-archive.json
 slack-snapshot.html
 people.csv
 recovered-data/
+# roborev snapshots
+/.roborev/
