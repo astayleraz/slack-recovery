@@ -1,5 +1,8 @@
 # slack-recovery
 
+[![CI](https://github.com/astayleraz/slack-recovery/actions/workflows/ci.yml/badge.svg)](https://github.com/astayleraz/slack-recovery/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
 Recover cached Slack messages, channels, DMs, and member contact directories from a local drive, old disk, or macOS Time Machine backup — and browse them in a self-contained offline HTML app.
 
 Everything runs **100% locally**:
@@ -117,4 +120,6 @@ python3 -m unittest discover -s tests -v
 
 ## License
 
-[MIT](LICENSE)
+Released under the permissive **[MIT License](LICENSE)** (`SPDX-License-Identifier: MIT`).
+
+Runtime dependencies ([`cclgroupltd/ccl_chromium_reader`](https://github.com/cclgroupltd/ccl_chromium_reader) and [`cclgroupltd/ccl_simplesnappy`](https://github.com/cclgroupltd/ccl_simplesnappy)) are also MIT-licensed.
